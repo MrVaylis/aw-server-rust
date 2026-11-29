@@ -59,6 +59,13 @@ mod import {
     /// `%LOCALAPPDATA%\\activitywatch\\activitywatch` (appauthor defaults to
     /// appname), not Roaming `%APPDATA%` (what `dirs::data_dir()` returns).
     fn default_dbfile_path() -> PathBuf {
+        use aw_models::paths::{configured_root, PathKind};
+        if let Some(root) = configured_root(PathKind::Data, "activitywatch") {
+            let candidate = root.join("aw-server").join("peewee-sqlite.v2.db");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
         #[cfg(windows)]
         let root = dirs::data_local_dir()
             .expect("Unable to read user data dir")

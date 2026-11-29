@@ -1,6 +1,7 @@
 // The public dir helpers use `Result<_, ()>` and are part of the crate API.
 #![allow(clippy::result_unit_err)]
 
+use aw_models::paths::{configured_root, PathKind};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,9 @@ pub fn appname() -> String {
 /// Platform appname for a given profile, observing on-disk state for `testing`.
 #[cfg(not(target_os = "android"))]
 pub fn appname_for(profile: &str) -> String {
+    if profile == TESTING_PROFILE && aw_models::paths::isolated_testing_storage() {
+        return TESTING_APPNAME.to_string();
+    }
     let roots = testing_detection_roots();
     let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
     appname_for_roots(profile, &roots)
@@ -857,6 +861,10 @@ fn using_legacy_testing_root_in_roots(profile: &str, roots: &[&Path]) -> bool {
 
 /// Whether `profile=testing` should stay on the shared `activitywatch` root.
 pub fn using_legacy_testing_root(profile: &str) -> bool {
+    #[cfg(not(target_os = "android"))]
+    if profile == TESTING_PROFILE && aw_models::paths::isolated_testing_storage() {
+        return false;
+    }
     let roots = testing_detection_roots();
     let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
     using_legacy_testing_root_in_roots(profile, &roots)
@@ -905,6 +913,11 @@ pub fn config_filename(profile: &str) -> String {
 
 #[cfg(not(target_os = "android"))]
 pub fn get_config_dir() -> Result<PathBuf, ()> {
+    if let Some(dir) = configured_root(PathKind::Config, &appname()) {
+        let dir = dir.join("aw-server-rust");
+        fs::create_dir_all(&dir).map_err(|_| ())?;
+        return Ok(dir);
+    }
     Ok(module_dir(
         user_config_root().ok_or(())?,
         &appname(),
@@ -919,11 +932,7 @@ pub fn get_config_dir() -> Result<PathBuf, ()> {
 
 #[cfg(not(target_os = "android"))]
 pub fn get_data_dir() -> Result<PathBuf, ()> {
-    Ok(module_dir(
-        user_data_root().ok_or(())?,
-        &appname(),
-        "aw-server-rust",
-    ))
+    get_data_dir_for(crate::config::get_profile())
 }
 
 /// Read-only counterpart of [`get_data_dir`]: the server's data dir as
@@ -931,6 +940,9 @@ pub fn get_data_dir() -> Result<PathBuf, ()> {
 /// For other processes (aw-sync) that store files next to the server's data.
 #[cfg(not(target_os = "android"))]
 pub fn data_dir_path() -> Result<PathBuf, ()> {
+    if let Some(dir) = configured_root(PathKind::Data, &appname()) {
+        return Ok(dir.join("aw-server-rust"));
+    }
     Ok(module_dir_readonly(
         user_data_root().ok_or(())?,
         &appname(),
@@ -950,6 +962,11 @@ pub fn get_data_dir() -> Result<PathBuf, ()> {
 
 #[cfg(not(target_os = "android"))]
 pub fn get_cache_dir() -> Result<PathBuf, ()> {
+    if let Some(dir) = configured_root(PathKind::Cache, &appname()) {
+        let dir = dir.join("aw-server-rust");
+        fs::create_dir_all(&dir).map_err(|_| ())?;
+        return Ok(dir);
+    }
     // Windows: %LOCALAPPDATA%\<appname>\Cache\<module>, as with `appdirs`
     // before #562 (`dirs::cache_dir()` is the bare %LOCALAPPDATA%, which would
     // put the cache in the data dir).
@@ -972,7 +989,11 @@ pub fn get_cache_dir() -> Result<PathBuf, ()> {
 
 #[cfg(not(target_os = "android"))]
 pub fn get_log_dir(module: &str) -> Result<PathBuf, ()> {
-    let dir = get_user_log_dir()?.join(module);
+    let root = match configured_root(PathKind::Logs, &appname()) {
+        Some(root) => root,
+        None => get_user_log_dir()?,
+    };
+    let dir = root.join(module);
     fs::create_dir_all(&dir).expect("Unable to create log dir");
     Ok(dir)
 }
@@ -1045,6 +1066,11 @@ pub fn validate_profile(name: &str) -> Result<(), String> {
 /// has not run yet.
 #[cfg(not(target_os = "android"))]
 fn get_data_dir_for(profile: &str) -> Result<PathBuf, ()> {
+    if let Some(dir) = configured_root(PathKind::Data, &appname_for(profile)) {
+        let dir = dir.join("aw-server-rust");
+        fs::create_dir_all(&dir).map_err(|_| ())?;
+        return Ok(dir);
+    }
     Ok(module_dir(
         user_data_root().ok_or(())?,
         &appname_for(profile),
@@ -1060,6 +1086,39 @@ fn get_data_dir_for(_profile: &str) -> Result<PathBuf, ()> {
 pub fn db_path(profile: &str) -> Result<PathBuf, ()> {
     let mut db_path = get_data_dir_for(profile)?;
     db_path.push(db_filename(profile));
+    #[cfg(not(target_os = "android"))]
+    if configured_root(PathKind::Data, &appname_for(profile)).is_some()
+        && !db_path.is_file()
+        && std::env::var("AW_ALLOW_EMPTY_DATA").as_deref() != Ok("1")
+    {
+        let mut roots = Vec::new();
+        roots.extend(user_data_root());
+        roots.extend(v0140_misplaced_root());
+        let app = appname_for(profile);
+        let mut candidates: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| {
+                root.join(&app)
+                    .join("aw-server-rust")
+                    .join(db_filename(profile))
+            })
+            .collect();
+        if profile == TESTING_PROFILE {
+            candidates.extend(roots.iter().flat_map(|root| {
+                [
+                    root.join(DEFAULT_APPNAME)
+                        .join("aw-server-rust")
+                        .join("sqlite-testing.db"),
+                    root.join(TESTING_APPNAME)
+                        .join("aw-server-rust")
+                        .join("sqlite.db"),
+                ]
+            }));
+        }
+        if candidates.iter().any(|candidate| candidate.is_file()) {
+            panic!("Configured database {} is missing while an existing database is present. Stop ActivityWatch and copy its data before restarting, or set AW_ALLOW_EMPTY_DATA=1 to intentionally start empty.", db_path.display());
+        }
+    }
     recover_preserved_histories(&db_path, profile == "default")
         .unwrap_or_else(|e| panic!("History recovery failed; originals are preserved: {e}"));
     Ok(db_path)

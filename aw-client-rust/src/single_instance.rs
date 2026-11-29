@@ -24,8 +24,14 @@ pub enum SingleInstanceError {
 
 impl SingleInstance {
     pub fn new(client_name: &str) -> Result<SingleInstance, SingleInstanceError> {
-        let cache_dir = cache_dir().ok_or(SingleInstanceError::LockDirCreation)?;
-        let lock_dir = cache_dir.join("activitywatch").join("client_locks");
+        use aw_models::paths::{configured_root, env_appname, PathKind};
+        let root = match configured_root(PathKind::Cache, &env_appname()) {
+            Some(root) => root,
+            None => cache_dir()
+                .ok_or(SingleInstanceError::LockDirCreation)?
+                .join("activitywatch"),
+        };
+        let lock_dir = root.join("client_locks");
         std::fs::create_dir_all(&lock_dir).map_err(|_| SingleInstanceError::LockDirCreation)?;
 
         let lockfile = lock_dir.join(client_name);

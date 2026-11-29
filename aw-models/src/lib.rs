@@ -20,6 +20,7 @@ mod bucket;
 mod duration;
 mod event;
 mod info;
+pub mod paths;
 mod query;
 mod settings;
 mod timeinterval;

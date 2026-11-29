@@ -234,12 +234,20 @@ impl std::fmt::Debug for RequestQueue {
 /// Default queue file for a client, under the aw-client data directory (the one
 /// aw-core's `get_data_dir("aw-client")` returns): `queued/<name>[-testing].v1.jsonl`.
 pub fn default_queue_path(client_name: &str, testing: bool) -> Option<PathBuf> {
+    use aw_models::paths::{configured_root, env_appname, PathKind};
+    let custom_root = configured_root(PathKind::Data, &env_appname());
     #[cfg(target_os = "windows")]
-    let root = dirs::data_local_dir()?
-        .join("activitywatch")
-        .join("activitywatch");
+    let root = match custom_root {
+        Some(root) => root,
+        None => dirs::data_local_dir()?
+            .join("activitywatch")
+            .join("activitywatch"),
+    };
     #[cfg(not(target_os = "windows"))]
-    let root = dirs::data_dir()?.join("activitywatch");
+    let root = match custom_root {
+        Some(root) => root,
+        None => dirs::data_dir()?.join("activitywatch"),
+    };
     let file = format!(
         "{client_name}{}.v{QUEUE_VERSION}.jsonl",
         if testing { "-testing" } else { "" }

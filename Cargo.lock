@@ -235,10 +235,12 @@ name = "aw-models"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs",
  "log",
  "schemars",
  "serde",
  "serde_json",
+ "toml 0.9.6",
 ]
 
 [[package]]

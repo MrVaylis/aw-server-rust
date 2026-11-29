@@ -49,6 +49,10 @@ impl ClientConfig {
 /// Path of `aw-client.toml`, matching aw-core's `get_config_dir("aw-client")`, which
 /// uses platformdirs' `user_config_dir("activitywatch")`.
 pub fn config_path() -> Option<PathBuf> {
+    use aw_models::paths::{configured_root, env_appname, PathKind};
+    if let Some(root) = configured_root(PathKind::Config, &env_appname()) {
+        return Some(root.join("aw-client").join("aw-client.toml"));
+    }
     #[cfg(target_os = "windows")]
     let root = dirs::data_local_dir()?
         .join("activitywatch")

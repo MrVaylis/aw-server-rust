@@ -43,6 +43,14 @@ pub fn resolve_profile(
 #[allow(dead_code)] // used by the aw-sync binary; the lib copy is unused (status.rs uses config_dir_path)
 #[cfg(not(target_os = "android"))]
 pub fn get_config_dir() -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(root) = aw_models::paths::configured_root(
+        aw_models::paths::PathKind::Config,
+        &aw_server::dirs::appname(),
+    ) {
+        let dir = root.join("aw-sync");
+        fs::create_dir_all(&dir)?;
+        return Ok(dir);
+    }
     let root = aw_server::dirs::user_config_root().ok_or("Unable to read user config dir")?;
     Ok(aw_server::dirs::module_dir(
         root,
@@ -59,6 +67,12 @@ pub fn get_config_dir() -> Result<PathBuf, Box<dyn Error>> {
 /// dir has not been (or could not be) migrated.
 #[cfg(not(target_os = "android"))]
 pub fn config_dir_path() -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(root) = aw_models::paths::configured_root(
+        aw_models::paths::PathKind::Config,
+        &aw_server::dirs::appname(),
+    ) {
+        return Ok(root.join("aw-sync"));
+    }
     let root = aw_server::dirs::user_config_root().ok_or("Unable to read user config dir")?;
     Ok(aw_server::dirs::module_dir_readonly(
         root,
@@ -165,6 +179,12 @@ pub fn get_server_config_path(testing: bool) -> Result<PathBuf, ()> {
         // server's data (before the server migrated it, or if migration
         // failed and the server keeps using it), so both read the same file.
         // aw-sync never moves the server's files.
+        if let Some(root) = aw_models::paths::configured_root(
+            aw_models::paths::PathKind::Config,
+            &aw_server::dirs::appname_for(effective),
+        ) {
+            return Ok(root.join("aw-server-rust").join(filename));
+        }
         let dir = aw_server::dirs::module_dir_readonly(
             aw_server::dirs::user_config_root().ok_or(())?,
             &aw_server::dirs::appname_for(effective),
