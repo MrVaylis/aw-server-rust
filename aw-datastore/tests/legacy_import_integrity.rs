@@ -66,3 +66,55 @@ fn failed_legacy_import_rolls_back_all_buckets_and_can_be_retried() {
     reader.close();
     assert_eq!(std::fs::read(&source_path).unwrap(), repaired);
 }
+
+#[test]
+fn default_import_waits_for_the_source_selected_before_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_path = temp.path().join("selected.sqlite");
+    let source = source_path.to_str().unwrap();
+    let target = temp
+        .path()
+        .join("target.sqlite")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let options = LegacyImportOptions {
+        enabled: true,
+        ..Default::default()
+    };
+
+    // Воспроизводим зафиксированное состояние после прерванного первого старта.
+    let marker = format!("default:{source}");
+    let writer = Datastore::new(target.clone(), false);
+    writer
+        .set_key_value_and_commit("legacy_import_pending", &marker)
+        .unwrap();
+    writer.close();
+
+    let writer = Datastore::new_with_legacy_import_opts(target.clone(), options.clone());
+    assert!(writer.get_buckets().is_err());
+    writer.close();
+    let reader = Datastore::open_reader(target.clone()).unwrap();
+    assert_eq!(
+        reader.get_key_value("legacy_import_pending").unwrap(),
+        marker
+    );
+    assert!(reader.get_buckets().unwrap().is_empty());
+    reader.close();
+
+    let legacy = Connection::open(source).unwrap();
+    legacy.execute_batch(
+        "CREATE TABLE buckets (rowid INTEGER PRIMARY KEY, id TEXT UNIQUE, name TEXT, type TEXT, client TEXT, hostname TEXT, created TEXT, datastr TEXT);
+         CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, starttime INTEGER, endtime INTEGER, datastr TEXT);
+         INSERT INTO buckets VALUES (1, 'synthetic', NULL, 'test', 'synthetic', 'synthetic', '2026-01-01T00:00:00Z', '{}');",
+    ).unwrap();
+    drop(legacy);
+
+    let writer = Datastore::new_with_legacy_import_opts(target, options);
+    assert!(writer.get_buckets().unwrap().contains_key("synthetic"));
+    assert_eq!(
+        writer.get_key_value("legacy_import_pending").unwrap(),
+        "done"
+    );
+    writer.close();
+}

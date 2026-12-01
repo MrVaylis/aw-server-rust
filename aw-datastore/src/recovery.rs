@@ -310,7 +310,7 @@ mod tests {
             let conn = Connection::open(&target).unwrap();
             conn.execute("INSERT INTO key_value(key, value, last_modified) VALUES ('windows_python_recovery', 'pending', 0)", []).unwrap();
             // The import succeeds but writing the completion marker fails
-            // (I/O error, busy database, ...). The worker must survive it.
+            // (I/O error, busy database, ...). Startup must stop before writes.
             conn.execute_batch("CREATE TRIGGER fail_marker BEFORE INSERT ON key_value WHEN NEW.key = 'windows_python_recovery' AND NEW.value = 'done' BEGIN SELECT RAISE(ABORT, 'simulated marker write failure'); END;").unwrap();
         }
         let python = Connection::open(&legacy).unwrap();
@@ -328,16 +328,15 @@ mod tests {
                 target.to_str().unwrap().into(),
                 opts.clone(),
             );
-            // The datastore stays usable, the import was rolled back with the
-            // marker, and the durable request is still pending for a retry.
+            assert!(ds.get_buckets().is_err());
+            ds.close();
+            let reader = Datastore::open_reader(target.to_str().unwrap().into()).unwrap();
             assert_eq!(
-                ds.get_key_value("windows_python_recovery").unwrap(),
-                "pending"
+                reader.get_key_value("windows_python_recovery").unwrap(),
+                format!("pending:{}", legacy.display())
             );
-            assert!(
-                ds.get_event_count("python", None, None).is_err(),
-                "rolled-back import must not leave a phantom bucket"
-            );
+            assert!(!reader.get_buckets().unwrap().contains_key("python"));
+            reader.close();
         }
         Connection::open(&target)
             .unwrap()

@@ -19,6 +19,7 @@ use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
 
+use crate::legacy_import::{default_import_source, LegacyDatastoreImportError};
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
 use crate::DatastoreError;
@@ -31,6 +32,8 @@ type RequestReceiver = request_channel::RequestReceiver<Command, Result<Response
 /// Longest a write stays in the open batch before it is committed, including
 /// when the worker is idle.
 const COMMIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const LEGACY_PENDING_KEY: &str = "legacy_import_pending";
+const WINDOWS_PYTHON_RECOVERY_KEY: &str = "windows_python_recovery";
 
 // CLOCK_BOOTTIME is monotonic and includes device suspend on Linux/Android.
 // std::time::Instant uses CLOCK_MONOTONIC there, which stops during suspend.
@@ -332,6 +335,62 @@ pub struct LegacyImportOptions {
     pub db_path_override: Option<String>,
 }
 
+impl LegacyImportOptions {
+    fn initial_marker(
+        &self,
+        discover_default: impl FnOnce() -> Result<Option<String>, LegacyDatastoreImportError>,
+    ) -> Result<String, LegacyDatastoreImportError> {
+        if let Some(path) = self.db_path_override.as_deref() {
+            return Ok(format!("explicit:{path}"));
+        }
+        Ok(match discover_default()? {
+            Some(path) => format!("default:{path}"),
+            None => "done".to_owned(),
+        })
+    }
+
+    fn pending_source(&self, marker: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        match self.db_path_override.as_deref() {
+            // Старый маркер не содержит пути. Для него требуется явно
+            // проверенный оператором источник вместо автоматического поиска.
+            Some(path) => (marker == "default" || marker.strip_prefix("explicit:") == Some(path))
+                .then(|| path.to_owned()),
+            None => marker
+                .strip_prefix("default:")
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
+        }
+    }
+}
+
+#[test]
+fn first_start_without_legacy_source_records_completion() {
+    let options = LegacyImportOptions {
+        enabled: true,
+        ..Default::default()
+    };
+    let marker = options.initial_marker(|| Ok(None)).unwrap();
+    assert_eq!(marker, "done");
+    assert_eq!(options.pending_source(&marker), None);
+}
+
+#[test]
+fn legacy_marker_without_source_requires_explicit_path() {
+    let mut options = LegacyImportOptions {
+        enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(options.pending_source("default"), None);
+    options.db_path_override = Some("verified.sqlite".to_owned());
+    assert_eq!(
+        options.pending_source("default").as_deref(),
+        Some("verified.sqlite")
+    );
+}
+
 struct DatastoreWorker {
     responder: RequestReceiver,
     legacy_import_opts: LegacyImportOptions,
@@ -374,6 +433,49 @@ impl DatastoreWorker {
                 self.privacy_engine = PrivacyFilterEngine::new(vec![]);
             }
             Err(e) => warn!("Failed to load privacy_filters setting: {e:?}"),
+        }
+    }
+
+    fn windows_recovery_source(
+        &self,
+        ds: &DatastoreInstance,
+        conn: &Connection,
+        first_import_source: Option<&str>,
+    ) -> Result<(bool, Option<String>), DatastoreError> {
+        let value = match ds.get_key_value(conn, WINDOWS_PYTHON_RECOVERY_KEY) {
+            Ok(value) if value == "done" => return Ok((false, None)),
+            Ok(value) => value,
+            Err(DatastoreError::NoSuchKey(_)) => return Ok((false, None)),
+            Err(err) => return Err(err),
+        };
+        let override_source = self.legacy_import_opts.db_path_override.as_deref();
+        let requested = first_import_source.or(override_source);
+        if value == "pending" {
+            let source = if let Some(path) = requested {
+                Some(path.to_owned())
+            } else {
+                default_import_source().map_err(|_| {
+                    DatastoreError::InternalError("Unable to select Windows recovery source".into())
+                })?
+            };
+            // Если Python-БД не обнаружена, старый Rust-профиль остаётся
+            // доступен, а поиск можно повторить после появления источника.
+            if let Some(path) = source.as_deref() {
+                ds.insert_key_value(
+                    conn,
+                    WINDOWS_PYTHON_RECOVERY_KEY,
+                    &format!("pending:{path}"),
+                )?;
+            }
+            return Ok((true, source));
+        }
+        match value.strip_prefix("pending:") {
+            Some(path) if !path.is_empty() && requested.is_none_or(|source| source == path) => {
+                Ok((true, Some(path.to_owned())))
+            }
+            _ => Err(DatastoreError::InternalError(
+                "Windows recovery requires the original source configuration".into(),
+            )),
         }
     }
 
@@ -439,20 +541,25 @@ impl DatastoreWorker {
             spawn_integrity_check(path.clone());
         }
 
-        const LEGACY_PENDING_KEY: &str = "legacy_import_pending";
-        let source_key = match &self.legacy_import_opts.db_path_override {
-            Some(path) => format!("explicit:{path}"),
-            None => "default".to_owned(),
-        };
-        // Схема и обязательство первого импорта фиксируются атомарно.
-        // Иначе crash после создания таблиц сделает first_init=false при retry.
+        // Схема, выбранный источник или факт его отсутствия фиксируются
+        // атомарно. После сбоя повтор не выбирает другую БД.
         let mut ds = if !read_only && self.legacy_import_opts.enabled {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
             let ds = DatastoreInstance::new(&tx, true).unwrap();
             if ds.is_first_init() {
-                ds.insert_key_value(&tx, LEGACY_PENDING_KEY, &source_key)
+                let marker = match self
+                    .legacy_import_opts
+                    .initial_marker(default_import_source)
+                {
+                    Ok(marker) => marker,
+                    Err(err) => {
+                        error!("Unable to select initial legacy import source: {err:?}");
+                        return;
+                    }
+                };
+                ds.insert_key_value(&tx, LEGACY_PENDING_KEY, &marker)
                     .unwrap();
             }
             tx.commit().unwrap();
@@ -460,17 +567,25 @@ impl DatastoreWorker {
         } else {
             DatastoreInstance::new(&conn, !read_only).unwrap()
         };
-        let legacy_pending = if read_only {
-            false
+        let pending_source = if read_only {
+            None
         } else {
             match ds.get_key_value(&conn, LEGACY_PENDING_KEY) {
-                Ok(value) if value == "done" => false,
-                Ok(value) if self.legacy_import_opts.enabled && value == source_key => true,
-                Ok(_) => {
-                    error!("Pending legacy import requires the original source configuration");
-                    return;
+                Ok(value) if value == "done" => None,
+                Ok(value) => {
+                    let Some(source) = self.legacy_import_opts.pending_source(&value) else {
+                        if value == "default" {
+                            error!("Pending legacy import predates source tracking; verify the original database and specify it using --import-legacy --legacy-dbpath");
+                        } else {
+                            error!(
+                                "Pending legacy import requires the original source configuration"
+                            );
+                        }
+                        return;
+                    };
+                    Some(source)
                 }
-                Err(DatastoreError::NoSuchKey(_)) => false,
+                Err(DatastoreError::NoSuchKey(_)) => None,
                 Err(_) => {
                     error!("Unable to read legacy import state");
                     return;
@@ -485,38 +600,46 @@ impl DatastoreWorker {
 
         // A durable migration request survives a process dying between path
         // resolution and actual Python import (including embedded/Tauri startup).
-        let python_recovery_pending = !read_only
-            && ds
-                .get_key_value(&conn, "windows_python_recovery")
-                .ok()
-                .as_deref()
-                == Some("pending");
+        let (python_recovery_pending, recovery_source) =
+            if !read_only && self.legacy_import_opts.enabled {
+                match self.windows_recovery_source(&ds, &conn, pending_source.as_deref()) {
+                    Ok(state) => state,
+                    Err(_) => {
+                        error!("Unable to resolve Windows Python recovery state");
+                        return;
+                    }
+                }
+            } else {
+                (false, None)
+            };
 
         // Ensure legacy import
-        if self.legacy_import_opts.enabled {
+        let legacy_pending = pending_source.is_some();
+        if !read_only
+            && self.legacy_import_opts.enabled
+            && (legacy_pending
+                || recovery_source.is_some()
+                || (!python_recovery_pending && self.legacy_import_opts.force))
+        {
             let transaction = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(transaction) => transaction,
                 Err(err) => {
                     panic!("Unable to start immediate transaction on SQLite database! {err}")
                 }
             };
-            let first_attempt = ds.is_first_init();
             let mut import_committed = false;
             match ds.ensure_legacy_import(
                 &transaction,
-                self.legacy_import_opts.db_path_override.as_deref(),
-                self.legacy_import_opts.force || python_recovery_pending || legacy_pending,
+                pending_source
+                    .as_deref()
+                    .or(recovery_source.as_deref())
+                    .or(self.legacy_import_opts.db_path_override.as_deref()),
+                true,
             ) {
                 Ok(imported) => {
-                    // Mark the obligation satisfied whenever the attempt completed
-                    // without error — a missing legacy database (_imported=false)
-                    // still means there is nothing left to import.
-                    let marked = if legacy_pending
-                        && !imported
-                        && (self.legacy_import_opts.db_path_override.is_some() || !first_attempt)
-                    {
+                    let marked = if !imported && (legacy_pending || python_recovery_pending) {
                         Err(DatastoreError::InternalError(
-                            "Explicit legacy source unavailable".into(),
+                            "Selected legacy source unavailable".into(),
                         ))
                     } else if legacy_pending {
                         ds.insert_key_value(&transaction, LEGACY_PENDING_KEY, "done")
@@ -525,7 +648,7 @@ impl DatastoreWorker {
                     }
                     .and_then(|()| {
                         if python_recovery_pending {
-                            ds.insert_key_value(&transaction, "windows_python_recovery", "done")
+                            ds.insert_key_value(&transaction, WINDOWS_PYTHON_RECOVERY_KEY, "done")
                         } else {
                             Ok(())
                         }
@@ -555,8 +678,10 @@ impl DatastoreWorker {
                     drop(transaction);
                 }
             }
-            if legacy_pending && !import_committed {
-                error!("First legacy import did not commit; retry required before serving writes");
+            if (legacy_pending || python_recovery_pending) && !import_committed {
+                error!(
+                    "Required legacy import did not commit; retry required before serving writes"
+                );
                 return;
             }
             // Both create_bucket and ensure_legacy_import mutate caches before

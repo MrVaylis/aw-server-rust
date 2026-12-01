@@ -1,6 +1,8 @@
 use crate::datastore::DatastoreInstance;
 use rusqlite::Connection;
 
+pub(crate) use import::default_import_source;
+
 #[derive(Debug, Clone)]
 pub enum LegacyDatastoreImportError {
     #[allow(dead_code)]
@@ -46,35 +48,66 @@ mod import {
 
     use super::LegacyDatastoreImportError;
 
-    fn dbfile_path(override_path: Option<&str>) -> PathBuf {
+    fn dbfile_path(override_path: Option<&str>) -> Result<PathBuf, LegacyDatastoreImportError> {
         match override_path {
-            Some(p) => PathBuf::from(p),
+            Some(p) => Ok(PathBuf::from(p)),
             None => default_dbfile_path(),
         }
     }
 
-    /// Where python aw-server keeps its database: platformdirs
-    /// `user_data_dir("activitywatch")`. On Windows that is
-    /// `%LOCALAPPDATA%\\activitywatch\\activitywatch` (appauthor defaults to
-    /// appname), not Roaming `%APPDATA%` (what `dirs::data_dir()` returns).
-    fn default_dbfile_path() -> PathBuf {
+    fn source_exists(path: &std::path::Path) -> Result<bool, LegacyDatastoreImportError> {
+        path.try_exists().map_err(|_| {
+            LegacyDatastoreImportError::SQLMapError("Unable to inspect legacy database".into())
+        })
+    }
+
+    pub(crate) fn default_import_source() -> Result<Option<String>, LegacyDatastoreImportError> {
+        let Some(path) = discover_default_dbfile()? else {
+            return Ok(None);
+        };
+        path.into_os_string().into_string().map(Some).map_err(|_| {
+            LegacyDatastoreImportError::SQLMapError("Legacy database path is not UTF-8".into())
+        })
+    }
+
+    fn configured_dbfile() -> Result<Option<PathBuf>, LegacyDatastoreImportError> {
         use aw_models::paths::{configured_root, PathKind};
         if let Some(root) = configured_root(PathKind::Data, "activitywatch") {
             let candidate = root.join("aw-server").join("peewee-sqlite.v2.db");
-            if candidate.is_file() {
-                return candidate;
+            if source_exists(&candidate)? {
+                return Ok(Some(candidate));
             }
         }
+        Ok(None)
+    }
+
+    fn discover_default_dbfile() -> Result<Option<PathBuf>, LegacyDatastoreImportError> {
+        if let Some(path) = configured_dbfile()? {
+            return Ok(Some(path));
+        }
+        let path = platform_dbfile_path()?;
+        Ok(source_exists(&path)?.then_some(path))
+    }
+
+    fn default_dbfile_path() -> Result<PathBuf, LegacyDatastoreImportError> {
+        match configured_dbfile()? {
+            Some(path) => Ok(path),
+            None => platform_dbfile_path(),
+        }
+    }
+
+    /// Where Python aw-server keeps its default database. Windows platformdirs
+    /// uses Local AppData and includes the app name twice.
+    fn platform_dbfile_path() -> Result<PathBuf, LegacyDatastoreImportError> {
         #[cfg(windows)]
-        let root = dirs::data_local_dir()
-            .expect("Unable to read user data dir")
-            .join("activitywatch")
-            .join("activitywatch");
+        let root =
+            dirs::data_local_dir().map(|path| path.join("activitywatch").join("activitywatch"));
         #[cfg(not(windows))]
-        let root = dirs::data_dir()
-            .expect("Unable to read user data dir")
-            .join("activitywatch");
-        root.join("aw-server").join("peewee-sqlite.v2.db")
+        let root = dirs::data_dir().map(|path| path.join("activitywatch"));
+        let root = root.ok_or_else(|| {
+            LegacyDatastoreImportError::SQLMapError("Unable to read user data dir".into())
+        })?;
+        Ok(root.join("aw-server").join("peewee-sqlite.v2.db"))
     }
 
     /// Dedup identity tuple for an event: (timestamp, duration_ns, canonical
@@ -242,7 +275,7 @@ mod import {
             ValueRef::Real(value) if value.is_finite() => {
                 // Семантика datetime.fromtimestamp(value / 1e6).
                 let seconds = value / 1_000_000.0;
-                let whole = seconds.floor();
+                let whole = seconds.trunc();
                 if whole < -9_223_373_000.0 || whole > 9_223_373_000.0 {
                     return None;
                 }
@@ -261,7 +294,7 @@ mod import {
         schema: LegacySchema,
     ) -> Result<Vec<Event>, LegacyDatastoreImportError> {
         let sql = match schema {
-            LegacySchema::Peewee => "SELECT timestamp, duration, datastr FROM eventmodel WHERE bucket_id=?1 ORDER BY timestamp DESC, id DESC",
+            LegacySchema::Peewee => "SELECT timestamp, duration, datastr FROM eventmodel WHERE bucket_id=?1 ORDER BY timestamp DESC, duration ASC, id ASC",
             LegacySchema::Sqlite => "SELECT starttime, endtime, datastr FROM events WHERE bucketrow=?1 ORDER BY starttime DESC, id DESC",
         };
         let mut stmt = conn
@@ -317,14 +350,12 @@ mod import {
         new_conn: &Connection,
         legacy_db_path_override: Option<&str>,
     ) -> Result<bool, LegacyDatastoreImportError> {
-        let legacy_db_path = dbfile_path(legacy_db_path_override);
+        let legacy_db_path = dbfile_path(legacy_db_path_override)?;
         info!(
             "Checking for legacy (Python aw-server) database at {}",
             legacy_db_path.display()
         );
-        if !legacy_db_path.try_exists().map_err(|_| {
-            LegacyDatastoreImportError::SQLMapError("Unable to inspect legacy database".into())
-        })? {
+        if !source_exists(&legacy_db_path)? {
             info!(
                 "No legacy database found at {}, skipping import",
                 legacy_db_path.display()
@@ -448,7 +479,7 @@ mod import {
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share"))
             .join("activitywatch");
         assert_eq!(
-            dbfile_path(None),
+            dbfile_path(None).unwrap(),
             expected.join("aw-server").join("peewee-sqlite.v2.db")
         );
     }
@@ -459,7 +490,7 @@ mod import {
     #[test]
     #[cfg_attr(not(feature = "legacy_import_tests"), ignore)]
     fn test_legacy_import() {
-        assert!(dbfile_path(None).exists());
+        assert!(dbfile_path(None).unwrap().exists());
         let mut new_conn =
             Connection::open_in_memory().expect("Unable to open corrupt legacy db file");
         let mut ds = DatastoreInstance::new(&mut new_conn, true).unwrap();
@@ -572,6 +603,25 @@ mod import {
         }
 
         #[test]
+        fn imports_tied_peewee_events_in_legacy_query_order() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("peewee.db");
+            write_fixture_legacy_db(
+                &path,
+                &[
+                    ("2026-01-01 10:00:00+00:00", 5.0, r#"{"n":1}"#),
+                    ("2026-01-01 10:00:00+00:00", 5.0, r#"{"n":2}"#),
+                ],
+            );
+            let (conn, mut ds) = new_datastore();
+            assert!(legacy_import(&mut ds, &conn, Some(path.to_str().unwrap())).unwrap());
+            let events = ds
+                .get_events(&conn, "aw-watcher-afk_testhost", None, None, Some(1))
+                .unwrap();
+            assert_eq!(events[0].data["n"], 1);
+        }
+
+        #[test]
         fn imports_sqlite_v1_metadata_exact_microseconds_and_duplicate_multiplicity() {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("sqlite.v1.db");
@@ -605,7 +655,8 @@ mod import {
                     "INSERT INTO events VALUES (102, 19, -1234567, -1234566, '{\"n\":1}');
                 INSERT INTO events VALUES (103, 19, 1234567, 1234567, '{\"n\":2}');
                 INSERT INTO events VALUES (104, 19, 1104537600000001.9, 1104537600000005.9, '{\"n\":3}');
-                INSERT INTO events VALUES (105, 19, -1234567.5, -1234566.5, '{\"n\":4}');",
+                INSERT INTO events VALUES (105, 19, -1234567.5, -1234566.5, '{\"n\":4}');
+                INSERT INTO events VALUES (106, 19, -0.500000000001, 0, '{\"n\":5}');",
                 )
                 .unwrap();
             drop(source);
@@ -614,13 +665,16 @@ mod import {
             let events = ds
                 .get_events_unclipped_strict(&conn, "synthetic", None, None, None)
                 .unwrap();
-            assert_eq!(events.len(), 5);
+            assert_eq!(events.len(), 6);
             let real = events.iter().find(|event| event.data["n"] == 3).unwrap();
             assert_eq!(real.timestamp.timestamp_micros(), 1104537600000002);
             assert_eq!(real.duration.num_microseconds(), Some(4));
             let before_epoch = events.iter().find(|event| event.data["n"] == 4).unwrap();
             assert_eq!(before_epoch.timestamp.timestamp_micros(), -1234568);
             assert_eq!(before_epoch.duration.num_microseconds(), Some(2));
+            let near_epoch = events.iter().find(|event| event.data["n"] == 5).unwrap();
+            assert_eq!(near_epoch.timestamp.timestamp_micros(), -1);
+            assert_eq!(near_epoch.duration.num_microseconds(), Some(1));
             assert_eq!(
                 events.iter().filter(|event| event.data["n"] == 1).count(),
                 2
@@ -879,6 +933,10 @@ mod import {
     use super::LegacyDatastoreImportError;
     use crate::datastore::DatastoreInstance;
     use rusqlite::Connection;
+
+    pub(crate) fn default_import_source() -> Result<Option<String>, LegacyDatastoreImportError> {
+        Ok(None)
+    }
 
     pub fn legacy_import(
         _new_ds: &mut DatastoreInstance,

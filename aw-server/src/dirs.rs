@@ -329,8 +329,7 @@ pub fn migrated_v0140_default_database() -> bool {
                 )
                 .ok()
             })
-            .as_deref()
-            == Some("pending")
+            .is_some_and(|value: String| value == "pending" || value.starts_with("pending:"))
     })
 }
 
