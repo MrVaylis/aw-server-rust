@@ -581,10 +581,10 @@ async fn main() -> Result<(), rocket::Error> {
     // A second, read-only handle for queries (#805). Opened only once the
     // writer has initialized (migrations, legacy import): any request on it
     // returns after that. Encrypted databases keep using the writer.
+    if let Err(e) = datastore.get_buckets() {
+        panic!("Datastore initialization failed: {e:?}");
+    }
     let reader = if reader_supported {
-        if let Err(e) = datastore.get_buckets() {
-            warn!("Datastore initialization failed: {e:?}");
-        }
         match aw_datastore::Datastore::open_reader(reader_db_path) {
             Ok(reader) => Some(reader),
             Err(e) => {

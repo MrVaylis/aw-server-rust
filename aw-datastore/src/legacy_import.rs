@@ -28,11 +28,10 @@ pub fn legacy_import(
 
 #[cfg(not(target_os = "android"))]
 mod import {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use rusqlite::types::ToSql;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, OpenFlags};
 
     use chrono::DateTime;
     use chrono::Duration;
@@ -85,14 +84,14 @@ mod import {
     /// `BucketAlreadyExists` or duplicating events.
     fn event_identity(event: &Event) -> Option<(DateTime<Utc>, i64, String)> {
         let duration_ns = event.duration.num_nanoseconds()?;
-        let sorted: std::collections::BTreeMap<_, _> = event.data.iter().collect();
-        let data_json = serde_json::to_string(&sorted).ok()?;
+        let mut data = serde_json::Value::Object(event.data.clone());
+        data.sort_all_objects();
+        let data_json = serde_json::to_string(&data).ok()?;
         Some((event.timestamp, duration_ns, data_json))
     }
 
-    /// Filters out events that are already present in `bucket_id`, matched
-    /// by `event_identity`. Only queries the time range the candidate events
-    /// span, so this stays cheap on a bucket with a long history.
+    /// Matches existing events one-for-one, preserving duplicate multiplicity.
+    /// Only queries the time range the candidate events span.
     fn dedup_against_existing(
         ds: &mut DatastoreInstance,
         conn: &Connection,
@@ -105,40 +104,106 @@ mod import {
         let start = events.iter().map(|e| e.timestamp).min().unwrap();
         let end = events.iter().map(|e| e.calculate_endtime()).max().unwrap();
         let existing = ds
-            .get_events_unclipped(conn, bucket_id, Some(start), Some(end), None)
+            .get_events_unclipped_strict(conn, bucket_id, Some(start), Some(end), None)
             .map_err(|err| {
                 LegacyDatastoreImportError::SQLMapError(format!(
                     "Failed to fetch existing events for dedup in '{bucket_id}': {err:?}"
                 ))
             })?;
-        let existing_identities: HashSet<_> = existing.iter().filter_map(event_identity).collect();
-        Ok(events
-            .into_iter()
-            .filter(|e| match event_identity(e) {
-                Some(identity) => !existing_identities.contains(&identity),
-                // Can't compute an identity (e.g. non-representable duration) — keep
-                // it rather than silently drop a legacy event.
-                None => true,
-            })
-            .collect())
+        let mut existing_identities = HashMap::new();
+        for event in &existing {
+            let identity = event_identity(event).ok_or_else(|| {
+                LegacyDatastoreImportError::SQLMapError("Invalid stored event identity".into())
+            })?;
+            *existing_identities.entry(identity).or_insert(0usize) += 1;
+        }
+        let mut unmatched = Vec::new();
+        for event in events {
+            let identity = event_identity(&event).ok_or_else(|| {
+                LegacyDatastoreImportError::SQLMapError("Invalid event identity".into())
+            })?;
+            match existing_identities.get_mut(&identity) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => unmatched.push(event),
+            }
+        }
+        Ok(unmatched)
     }
 
-    fn get_legacy_buckets(conn: &Connection) -> Result<Vec<Bucket>, LegacyDatastoreImportError> {
-        let mut stmt = match conn
-            .prepare("SELECT key, id, type, client, hostname, created FROM bucketmodel")
-        {
-            Ok(stmt) => stmt,
-            Err(err) => return Err(LegacyDatastoreImportError::SQLPrepareError(err.to_string())),
+    #[derive(Clone, Copy)]
+    enum LegacySchema {
+        Peewee,
+        Sqlite,
+    }
+
+    fn schema(conn: &Connection) -> Result<LegacySchema, LegacyDatastoreImportError> {
+        let table_exists = |name| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|err| LegacyDatastoreImportError::SQLMapError(err.to_string()))
         };
-        let bucket_rows = match stmt.query_map(&[] as &[&dyn ToSql], |row| {
+        match (
+            table_exists("bucketmodel")?,
+            table_exists("eventmodel")?,
+            table_exists("buckets")?,
+            table_exists("events")?,
+        ) {
+            (true, true, false, false) => Ok(LegacySchema::Peewee),
+            (false, false, true, true) => Ok(LegacySchema::Sqlite),
+            _ => Err(LegacyDatastoreImportError::SQLMapError(
+                "Unknown or ambiguous legacy database schema".into(),
+            )),
+        }
+    }
+
+    fn get_legacy_buckets(
+        conn: &Connection,
+        schema: LegacySchema,
+    ) -> Result<Vec<Bucket>, LegacyDatastoreImportError> {
+        let sql = match schema {
+            LegacySchema::Peewee => {
+                let has_data: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bucketmodel') WHERE name='datastr')",
+                    [], |row| row.get(0),
+                ).map_err(|err| LegacyDatastoreImportError::SQLMapError(err.to_string()))?;
+                if has_data {
+                    "SELECT key, id, type, client, hostname, created, datastr FROM bucketmodel"
+                } else {
+                    "SELECT key, id, type, client, hostname, created, NULL FROM bucketmodel"
+                }
+            }
+            LegacySchema::Sqlite => {
+                "SELECT rowid, id, type, client, hostname, created, datastr FROM buckets"
+            }
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|err| LegacyDatastoreImportError::SQLPrepareError(err.to_string()))?;
+        let bucket_rows = match stmt.query_map([], |row| {
+            let raw: Option<String> = row.get(6)?;
+            let data = raw.filter(|value| !value.is_empty()).map_or_else(
+                || Ok(serde_json::Map::new()),
+                |raw| {
+                    serde_json::from_str(&raw).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            6,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })
+                },
+            )?;
             Ok(Bucket {
                 bid: row.get(0)?,
                 id: row.get(1)?,
                 _type: row.get(2)?,
                 client: row.get(3)?,
                 hostname: row.get(4)?,
-                created: row.get(5)?,
-                data: json_map! {},
+                created: Some(row.get(5)?),
+                data,
                 events: None,
                 last_updated: None,
                 metadata: BucketMetadata {
@@ -159,84 +224,90 @@ mod import {
         for bucket_res in bucket_rows {
             match bucket_res {
                 Ok(bucket) => buckets.push(bucket),
-                Err(err) => panic!("{err:?}"),
+                Err(_) => {
+                    return Err(LegacyDatastoreImportError::SQLMapError(
+                        "Invalid legacy bucket row".into(),
+                    ))
+                }
             }
         }
         Ok(buckets)
     }
 
+    /// Python SQLite v1 хранит микросекунды как INTEGER или REAL.
+    fn sqlite_timestamp_us(value: rusqlite::types::ValueRef<'_>) -> Option<i64> {
+        use rusqlite::types::ValueRef;
+        match value {
+            ValueRef::Integer(value) => Some(value),
+            ValueRef::Real(value) if value.is_finite() => {
+                // Семантика datetime.fromtimestamp(value / 1e6).
+                let seconds = value / 1_000_000.0;
+                let whole = seconds.floor();
+                if whole < -9_223_373_000.0 || whole > 9_223_373_000.0 {
+                    return None;
+                }
+                let fractional = ((seconds - whole) * 1_000_000.0).round_ties_even() as i64;
+                (whole as i64)
+                    .checked_mul(1_000_000)?
+                    .checked_add(fractional)
+            }
+            _ => None,
+        }
+    }
+
     fn get_legacy_events(
         conn: &Connection,
         bucket_id: i64,
+        schema: LegacySchema,
     ) -> Result<Vec<Event>, LegacyDatastoreImportError> {
-        let mut stmt = match conn.prepare(
-            "
-                SELECT timestamp, duration, datastr
-                FROM eventmodel
-                WHERE bucket_id = ?1
-                ORDER BY timestamp DESC
-            ;",
-        ) {
-            Ok(stmt) => stmt,
-            Err(err) => return Err(LegacyDatastoreImportError::SQLPrepareError(err.to_string())),
+        let sql = match schema {
+            LegacySchema::Peewee => "SELECT timestamp, duration, datastr FROM eventmodel WHERE bucket_id=?1 ORDER BY timestamp DESC, id DESC",
+            LegacySchema::Sqlite => "SELECT starttime, endtime, datastr FROM events WHERE bucketrow=?1 ORDER BY starttime DESC, id DESC",
         };
-
-        let rows = match stmt.query_map([&bucket_id], |row| {
-            let timestamp_str: String = row.get(0)?;
-            let duration_float: f64 = row.get(1)?;
-            let data_str: String = row.get(2)?;
-            Ok((timestamp_str, duration_float, data_str))
-        }) {
-            Ok(rows) => rows,
-            Err(err) => {
-                return Err(LegacyDatastoreImportError::SQLMapError(format!(
-                    "Failed to query get_legacy_events SQL statement: {err:?}"
-                )))
-            }
-        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|err| LegacyDatastoreImportError::SQLPrepareError(err.to_string()))?;
+        let mut rows = stmt
+            .query([bucket_id])
+            .map_err(|err| LegacyDatastoreImportError::SQLMapError(err.to_string()))?;
         let mut list = Vec::new();
-        for row in rows {
-            match row {
-                Ok((timestamp_str, duration_float, data_str)) => {
-                    let timestamp_str = timestamp_str.replace(' ', "T");
-                    let timestamp = match DateTime::parse_from_rfc3339(&timestamp_str) {
-                        Ok(timestamp) => timestamp.with_timezone(&Utc),
-                        Err(err) => panic!("Timestamp string {timestamp_str}: {err:?}"),
-                    };
-
-                    let duration_ns = match aw_models::seconds_to_nanos(duration_float) {
-                        Some(ns) => ns,
-                        None => {
-                            warn!(
-                                "Skipping event with invalid duration {} in bucket {}",
-                                duration_float, bucket_id
-                            );
-                            continue;
-                        }
-                    };
-
-                    let data: serde_json::map::Map<String, serde_json::Value> =
-                        match serde_json::from_str(&data_str) {
-                            Ok(data) => data,
-                            Err(err) => {
-                                warn!(
-                                    "Unable to parse JSON data in event from bucket {}\n{}\n{}",
-                                    bucket_id, err, data_str
-                                );
-                                continue;
-                            }
-                        };
-
-                    let event = Event {
-                        id: None,
-                        timestamp,
-                        duration: Duration::nanoseconds(duration_ns),
-                        data,
-                    };
-                    list.push(event)
+        let invalid = || LegacyDatastoreImportError::SQLMapError("Invalid legacy event row".into());
+        while let Some(row) = rows.next().map_err(|_| invalid())? {
+            let (timestamp, duration_ns) = match schema {
+                LegacySchema::Peewee => {
+                    let timestamp: String = row.get(0).map_err(|_| invalid())?;
+                    let timestamp = DateTime::parse_from_rfc3339(&timestamp.replace(' ', "T"))
+                        .map_err(|_| invalid())?
+                        .with_timezone(&Utc);
+                    let seconds: f64 = row.get(1).map_err(|_| invalid())?;
+                    let duration = aw_models::seconds_to_nanos(seconds).ok_or_else(invalid)?;
+                    (timestamp, duration)
                 }
-                Err(err) => panic!("Corrupt event in bucket {bucket_id}: {err}"),
+                LegacySchema::Sqlite => {
+                    let start = sqlite_timestamp_us(row.get_ref(0).map_err(|_| invalid())?)
+                        .ok_or_else(invalid)?;
+                    let end = sqlite_timestamp_us(row.get_ref(1).map_err(|_| invalid())?)
+                        .ok_or_else(invalid)?;
+                    let timestamp = DateTime::from_timestamp_micros(start).ok_or_else(invalid)?;
+                    let duration = end
+                        .checked_sub(start)
+                        .and_then(|us| us.checked_mul(1000))
+                        .ok_or_else(invalid)?;
+                    (timestamp, duration)
+                }
             };
+            let start_ns = timestamp.timestamp_nanos_opt().ok_or_else(invalid)?;
+            if duration_ns < 0 || start_ns.checked_add(duration_ns).is_none() {
+                return Err(invalid());
+            }
+            let raw: String = row.get(2).map_err(|_| invalid())?;
+            let data = serde_json::from_str(&raw).map_err(|_| invalid())?;
+            list.push(Event {
+                id: None,
+                timestamp,
+                duration: Duration::nanoseconds(duration_ns),
+                data,
+            });
         }
         Ok(list)
     }
@@ -251,7 +322,9 @@ mod import {
             "Checking for legacy (Python aw-server) database at {}",
             legacy_db_path.display()
         );
-        if !legacy_db_path.exists() {
+        if !legacy_db_path.try_exists().map_err(|_| {
+            LegacyDatastoreImportError::SQLMapError("Unable to inspect legacy database".into())
+        })? {
             info!(
                 "No legacy database found at {}, skipping import",
                 legacy_db_path.display()
@@ -262,17 +335,52 @@ mod import {
             "Found legacy database at {}, importing",
             legacy_db_path.display()
         );
-        let legacy_conn = Connection::open(&legacy_db_path).unwrap_or_else(|err| {
-            panic!(
-                "Unable to open legacy db file at {}: {err}",
-                legacy_db_path.display()
+        let mut legacy_conn = Connection::open_with_flags(
+            &legacy_db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| {
+            LegacyDatastoreImportError::SQLMapError(
+                "Unable to open legacy database read-only".into(),
             )
-        });
-
-        let buckets = get_legacy_buckets(&legacy_conn)?;
+        })?;
+        let snapshot = legacy_conn
+            .transaction()
+            .map_err(|err| LegacyDatastoreImportError::SQLMapError(err.to_string()))?;
+        let schema = schema(&snapshot)?;
+        // Проверяем столбцы даже при пустом списке buckets.
+        snapshot
+            .prepare(match schema {
+                LegacySchema::Peewee => {
+                    "SELECT id, bucket_id, timestamp, duration, datastr FROM eventmodel LIMIT 0"
+                }
+                LegacySchema::Sqlite => {
+                    "SELECT id, bucketrow, starttime, endtime, datastr FROM events LIMIT 0"
+                }
+            })
+            .map_err(|err| LegacyDatastoreImportError::SQLPrepareError(err.to_string()))?;
+        let orphan_query = match schema {
+            LegacySchema::Peewee => "SELECT EXISTS(SELECT 1 FROM eventmodel e LEFT JOIN bucketmodel b ON e.bucket_id=b.key WHERE b.key IS NULL)",
+            LegacySchema::Sqlite => "SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN buckets b ON e.bucketrow=b.rowid WHERE b.rowid IS NULL)",
+        };
+        let has_orphans: bool = snapshot
+            .query_row(orphan_query, [], |row| row.get(0))
+            .map_err(|err| LegacyDatastoreImportError::SQLMapError(err.to_string()))?;
+        if has_orphans {
+            return Err(LegacyDatastoreImportError::SQLMapError(
+                "Legacy database contains orphaned events".into(),
+            ));
+        }
+        let buckets = get_legacy_buckets(&snapshot, schema)?;
         info!("Legacy database has {} bucket(s) to import", buckets.len());
         for bucket in &buckets {
-            let events = get_legacy_events(&legacy_conn, bucket.bid.unwrap())?;
+            let events = get_legacy_events(
+                &snapshot,
+                bucket.bid.ok_or_else(|| {
+                    LegacyDatastoreImportError::SQLMapError("Missing legacy bucket key".into())
+                })?,
+                schema,
+            )?;
             let num_events = events.len(); // Save len before lending events to insert_events
             match new_ds.create_bucket(new_conn, bucket.clone()) {
                 Ok(_) => {
@@ -464,6 +572,123 @@ mod import {
         }
 
         #[test]
+        fn imports_sqlite_v1_metadata_exact_microseconds_and_duplicate_multiplicity() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("sqlite.v1.db");
+            let source = Connection::open(&path).unwrap();
+            source.execute_batch(
+                "CREATE TABLE buckets (rowid INTEGER PRIMARY KEY, id TEXT UNIQUE, name TEXT, type TEXT, client TEXT, hostname TEXT, created TEXT, datastr TEXT);
+                 CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, starttime INTEGER, endtime INTEGER, datastr TEXT);
+                 INSERT INTO buckets VALUES (19, 'synthetic', NULL, 'test', 'synthetic', 'synthetic', '2026-01-01T00:00:00+00:00', '{\"nested\":{\"a\":1},\"device_id\":\"synthetic\"}');
+                 INSERT INTO events VALUES (101, 19, -1234567, -1234566, '{\"n\":1}');",
+            ).unwrap();
+            drop(source);
+            let original = std::fs::read(&path).unwrap();
+            let (conn, mut ds) = new_datastore();
+            let path_str = path.to_str().unwrap();
+            assert!(legacy_import(&mut ds, &conn, Some(path_str)).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(
+                ds.get_bucket("synthetic").unwrap().data["device_id"],
+                "synthetic"
+            );
+            let events = ds
+                .get_events_unclipped_strict(&conn, "synthetic", None, None, None)
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].timestamp.timestamp_micros(), -1234567);
+            assert_eq!(events[0].duration.num_nanoseconds(), Some(1000));
+
+            let source = Connection::open(&path).unwrap();
+            source
+                .execute_batch(
+                    "INSERT INTO events VALUES (102, 19, -1234567, -1234566, '{\"n\":1}');
+                INSERT INTO events VALUES (103, 19, 1234567, 1234567, '{\"n\":2}');
+                INSERT INTO events VALUES (104, 19, 1104537600000001.9, 1104537600000005.9, '{\"n\":3}');
+                INSERT INTO events VALUES (105, 19, -1234567.5, -1234566.5, '{\"n\":4}');",
+                )
+                .unwrap();
+            drop(source);
+            assert!(legacy_import(&mut ds, &conn, Some(path_str)).unwrap());
+            assert!(legacy_import(&mut ds, &conn, Some(path_str)).unwrap());
+            let events = ds
+                .get_events_unclipped_strict(&conn, "synthetic", None, None, None)
+                .unwrap();
+            assert_eq!(events.len(), 5);
+            let real = events.iter().find(|event| event.data["n"] == 3).unwrap();
+            assert_eq!(real.timestamp.timestamp_micros(), 1104537600000002);
+            assert_eq!(real.duration.num_microseconds(), Some(4));
+            let before_epoch = events.iter().find(|event| event.data["n"] == 4).unwrap();
+            assert_eq!(before_epoch.timestamp.timestamp_micros(), -1234568);
+            assert_eq!(before_epoch.duration.num_microseconds(), Some(2));
+            assert_eq!(
+                events.iter().filter(|event| event.data["n"] == 1).count(),
+                2
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.duration.is_zero())
+                    .count(),
+                1
+            );
+        }
+
+        #[test]
+        fn imports_peewee_bucket_data_when_present() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("peewee.db");
+            write_fixture_legacy_db(&path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let source = Connection::open(&path).unwrap();
+            source.execute_batch("ALTER TABLE bucketmodel ADD COLUMN datastr TEXT;
+                UPDATE bucketmodel SET datastr='{\"device_id\":\"synthetic\",\"custom\":{\"b\":2}}';").unwrap();
+            drop(source);
+            let (conn, mut ds) = new_datastore();
+            assert!(legacy_import(&mut ds, &conn, Some(path.to_str().unwrap())).unwrap());
+            let data = ds.get_bucket("aw-watcher-afk_testhost").unwrap().data;
+            assert_eq!(data["device_id"], "synthetic");
+            assert_eq!(data["custom"]["b"], 2);
+        }
+
+        #[test]
+        fn invalid_event_rows_fail_without_disclosing_payload() {
+            for (timestamp, duration, data) in [
+                ("not-a-date", 5.0, "{}"),
+                ("2026-01-01T00:00:00Z", -5.0, "{}"),
+                (
+                    "2026-01-01T00:00:00Z",
+                    5.0,
+                    "{SYNTHETIC_PRIVATE_DO_NOT_LEAK",
+                ),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("invalid.db");
+                write_fixture_legacy_db(&path, &[(timestamp, duration, data)]);
+                let (conn, mut ds) = new_datastore();
+                let error =
+                    legacy_import(&mut ds, &conn, Some(path.to_str().unwrap())).unwrap_err();
+                assert!(matches!(error, LegacyDatastoreImportError::SQLMapError(_)));
+                assert!(!format!("{error:?}").contains("SYNTHETIC_PRIVATE_DO_NOT_LEAK"));
+                assert!(ds.get_buckets().is_empty());
+            }
+        }
+
+        #[test]
+        fn orphaned_rows_are_rejected_before_destination_mutation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("orphan.db");
+            write_fixture_legacy_db(&path, &[("2026-01-01T00:00:00Z", 5.0, "{}")]);
+            let source = Connection::open(&path).unwrap();
+            source
+                .execute("UPDATE eventmodel SET bucket_id=999", [])
+                .unwrap();
+            drop(source);
+            let (conn, mut ds) = new_datastore();
+            assert!(legacy_import(&mut ds, &conn, Some(path.to_str().unwrap())).is_err());
+            assert!(ds.get_buckets().is_empty());
+        }
+
+        #[test]
         fn bucket_creation_failure_returns_import_error() {
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
@@ -486,11 +711,20 @@ mod import {
         fn assert_event_insertion_failure_returns_import_error(existing_bucket: bool) {
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
-            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            write_fixture_legacy_db(
+                &legacy_path,
+                &[(
+                    "2026-01-01 10:00:00+00:00",
+                    5.0,
+                    r#"{"title":"SYNTHETIC_PRIVATE_DO_NOT_LEAK"}"#,
+                )],
+            );
             let (conn, mut ds) = new_datastore();
             if existing_bucket {
                 let legacy_conn = Connection::open(&legacy_path).unwrap();
-                let bucket = get_legacy_buckets(&legacy_conn).unwrap().remove(0);
+                let bucket = get_legacy_buckets(&legacy_conn, LegacySchema::Peewee)
+                    .unwrap()
+                    .remove(0);
                 ds.create_bucket(&conn, bucket).unwrap();
             }
             conn.execute_batch(
@@ -509,7 +743,8 @@ mod import {
                 Err(LegacyDatastoreImportError::Import(message)) => {
                     assert!(message.contains(expected_operation), "{message}");
                     assert!(
-                        message.contains("injected event write failure"),
+                        message.contains("SQLite error code")
+                            && !message.contains("SYNTHETIC_PRIVATE_DO_NOT_LEAK"),
                         "{message}"
                     );
                 }

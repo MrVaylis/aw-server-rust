@@ -272,14 +272,14 @@ fn _migrate_v4_to_v5(conn: &Connection) {
     // permanently grow the database file by the new index's size.
     conn.execute_batch(
         "
-        BEGIN EXCLUSIVE TRANSACTION;
+        SAVEPOINT migration_v5;
         DROP INDEX IF EXISTS events_bucketrow_index;
         DROP INDEX IF EXISTS events_starttime_index;
         DROP INDEX IF EXISTS events_endtime_index;
         CREATE INDEX IF NOT EXISTS events_bucketrow_starttime_endtime_index
             ON events(bucketrow, starttime DESC, endtime);
         PRAGMA user_version = 5;
-        COMMIT;
+        RELEASE migration_v5;
     ",
     )
     .expect("Failed to run v5 migration transaction");
@@ -287,11 +287,11 @@ fn _migrate_v4_to_v5(conn: &Connection) {
 
 fn _migrate_v5_to_v6(conn: &Connection) {
     conn.execute_batch(
-        "BEGIN EXCLUSIVE TRANSACTION;
+        "SAVEPOINT migration_v6;
          CREATE INDEX IF NOT EXISTS events_bucketrow_endtime_starttime_index
              ON events(bucketrow, endtime, starttime DESC);
          PRAGMA user_version = 6;
-         COMMIT;",
+         RELEASE migration_v6;",
     )
     .expect("Failed to run v6 migration transaction");
 }
@@ -444,6 +444,13 @@ pub(crate) fn parse_event_row(
     let mut endtime_ns: i64 = row.get(2)?;
     let data_str: String = row.get(3)?;
 
+    if endtime_ns
+        .checked_sub(starttime_ns)
+        .filter(|duration| *duration >= 0)
+        .is_none()
+    {
+        return Err(rusqlite::Error::IntegralValueOutOfRange(2, endtime_ns));
+    }
     if let Some((starttime_filter_ns, endtime_filter_ns)) = clip {
         if starttime_ns < starttime_filter_ns {
             starttime_ns = starttime_filter_ns
@@ -654,6 +661,10 @@ impl DatastoreInstance {
     /// when the writer creates, deletes, renames or imports buckets.
     pub fn reload_buckets(&mut self, conn: &Connection) -> Result<(), DatastoreError> {
         self.get_stored_buckets(conn)
+    }
+
+    pub(crate) fn is_first_init(&self) -> bool {
+        self.first_init
     }
 
     fn read_buckets_signature(conn: &Connection) -> Result<(i64, i64, String), DatastoreError> {
@@ -1013,7 +1024,8 @@ impl DatastoreInstance {
                 }
                 Err(err) => {
                     return Err(DatastoreError::InternalError(format!(
-                        "Failed to insert event: {event:?}, {err}"
+                        "Failed to insert event: SQLite error code {:?}",
+                        err.sqlite_error_code()
                     )));
                 }
             };

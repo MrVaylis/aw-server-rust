@@ -439,7 +439,44 @@ impl DatastoreWorker {
             spawn_integrity_check(path.clone());
         }
 
-        let mut ds = DatastoreInstance::new(&conn, !read_only).unwrap();
+        const LEGACY_PENDING_KEY: &str = "legacy_import_pending";
+        let source_key = match &self.legacy_import_opts.db_path_override {
+            Some(path) => format!("explicit:{path}"),
+            None => "default".to_owned(),
+        };
+        // Схема и обязательство первого импорта фиксируются атомарно.
+        // Иначе crash после создания таблиц сделает first_init=false при retry.
+        let mut ds = if !read_only && self.legacy_import_opts.enabled {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let ds = DatastoreInstance::new(&tx, true).unwrap();
+            if ds.is_first_init() {
+                ds.insert_key_value(&tx, LEGACY_PENDING_KEY, &source_key)
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            ds
+        } else {
+            DatastoreInstance::new(&conn, !read_only).unwrap()
+        };
+        let legacy_pending = if read_only {
+            false
+        } else {
+            match ds.get_key_value(&conn, LEGACY_PENDING_KEY) {
+                Ok(value) if value == "done" => false,
+                Ok(value) if self.legacy_import_opts.enabled && value == source_key => true,
+                Ok(_) => {
+                    error!("Pending legacy import requires the original source configuration");
+                    return;
+                }
+                Err(DatastoreError::NoSuchKey(_)) => false,
+                Err(_) => {
+                    error!("Unable to read legacy import state");
+                    return;
+                }
+            }
+        };
 
         // Load persisted privacy filters before serving inserts. The engine
         // starts empty; without this, rules saved in a previous process sit
@@ -463,24 +500,42 @@ impl DatastoreWorker {
                     panic!("Unable to start immediate transaction on SQLite database! {err}")
                 }
             };
+            let first_attempt = ds.is_first_init();
+            let mut import_committed = false;
             match ds.ensure_legacy_import(
                 &transaction,
                 self.legacy_import_opts.db_path_override.as_deref(),
-                self.legacy_import_opts.force || python_recovery_pending,
+                self.legacy_import_opts.force || python_recovery_pending || legacy_pending,
             ) {
-                Ok(_imported) => {
+                Ok(imported) => {
                     // Mark the obligation satisfied whenever the attempt completed
                     // without error — a missing legacy database (_imported=false)
                     // still means there is nothing left to import.
-                    let marked = if python_recovery_pending {
-                        ds.insert_key_value(&transaction, "windows_python_recovery", "done")
+                    let marked = if legacy_pending
+                        && !imported
+                        && (self.legacy_import_opts.db_path_override.is_some() || !first_attempt)
+                    {
+                        Err(DatastoreError::InternalError(
+                            "Explicit legacy source unavailable".into(),
+                        ))
+                    } else if legacy_pending {
+                        ds.insert_key_value(&transaction, LEGACY_PENDING_KEY, "done")
                     } else {
                         Ok(())
-                    };
+                    }
+                    .and_then(|()| {
+                        if python_recovery_pending {
+                            ds.insert_key_value(&transaction, "windows_python_recovery", "done")
+                        } else {
+                            Ok(())
+                        }
+                    });
                     match marked {
                         Ok(()) => {
                             if let Err(err) = transaction.commit() {
                                 error!("Failed to commit legacy import transaction: {err}");
+                            } else {
+                                import_committed = true;
                             }
                         }
                         Err(err) => {
@@ -489,7 +544,7 @@ impl DatastoreWorker {
                             // marker so the still-pending request retries on the
                             // next start.
                             error!(
-                                "Failed to mark windows_python_recovery done (rolling back legacy import): {err:?}"
+                                "Failed to finalize legacy import state (rolling back): {err:?}"
                             );
                             drop(transaction);
                         }
@@ -499,6 +554,10 @@ impl DatastoreWorker {
                     error!("Failed to do legacy import (rolling back): {:?}", err);
                     drop(transaction);
                 }
+            }
+            if legacy_pending && !import_committed {
+                error!("First legacy import did not commit; retry required before serving writes");
+                return;
             }
             // Both create_bucket and ensure_legacy_import mutate caches before
             // commit. Rebuild them after rollback/commit, never serve phantom rows.

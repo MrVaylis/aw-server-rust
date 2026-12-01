@@ -33,7 +33,7 @@ impl<Req, Res> Clone for RequestSender<Req, Res> {
 
 impl<Req, Res> RequestSender<Req, Res> {
     pub(crate) fn request(&self, request: Req) -> Result<ResponseReceiver<Res>, Disconnected> {
-        let (tx, rx) = cc::unbounded();
+        let (tx, rx) = cc::bounded(1);
         self.tx
             .send((request, ResponseSender { tx }))
             .map_err(|_| Disconnected)?;
@@ -81,9 +81,30 @@ pub(crate) struct ResponseSender<Res> {
 
 impl<Res> ResponseSender<Res> {
     pub(crate) fn respond(&self, response: Res) {
-        // Same contract as `mpsc_requests`: every caller waits for its response.
-        if self.tx.send(response).is_err() {
-            panic!("Response failed, send pipe was broken during request!")
-        }
+        // A caller can disconnect or be cancelled while the operation runs.
+        // The worker must survive and continue handling other requests.
+        // The one-shot response slot never needs to block the worker.
+        let _ = self.tx.try_send(response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_response_does_not_prevent_later_requests() {
+        let (sender, receiver) = channel::<u8, u8>();
+        let abandoned = sender.request(1).unwrap();
+        drop(abandoned);
+        let (request, response) = receiver.poll().unwrap();
+        assert_eq!(request, 1);
+        response.respond(11);
+
+        let waiting = sender.request(2).unwrap();
+        let (request, response) = receiver.poll().unwrap();
+        assert_eq!(request, 2);
+        response.respond(22);
+        assert_eq!(waiting.collect().unwrap(), 22);
     }
 }
