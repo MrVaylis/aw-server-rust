@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::thread;
 use std::{
     fs::File,
@@ -336,6 +337,20 @@ pub struct LegacyImportOptions {
 }
 
 impl LegacyImportOptions {
+    fn absolute_source(&self) -> Result<Option<String>, DatastoreError> {
+        self.db_path_override
+            .as_deref()
+            .map(|path| {
+                std::path::absolute(path)
+                    .ok()
+                    .and_then(|path| path.into_os_string().into_string().ok())
+                    .ok_or_else(|| {
+                        DatastoreError::InternalError("Invalid legacy source path".into())
+                    })
+            })
+            .transpose()
+    }
+
     fn initial_marker(
         &self,
         discover_default: impl FnOnce() -> Result<Option<String>, LegacyDatastoreImportError>,
@@ -349,21 +364,31 @@ impl LegacyImportOptions {
         })
     }
 
-    fn pending_source(&self, marker: &str) -> Option<String> {
+    fn pending_source(&self, marker: &str, confirmed_absolute: bool) -> Option<String> {
         if !self.enabled {
             return None;
         }
         match self.db_path_override.as_deref() {
             // Старый маркер не содержит пути. Для него требуется явно
             // проверенный оператором источник вместо автоматического поиска.
-            Some(path) => (marker == "default" || marker.strip_prefix("explicit:") == Some(path))
-                .then(|| path.to_owned()),
+            Some(path) => {
+                let saved = marker.strip_prefix("explicit:");
+                let verified_legacy = confirmed_absolute
+                    && (marker == "default"
+                        || saved.is_some_and(|saved| matches_relative_source(path, saved)));
+                (saved == Some(path) || verified_legacy).then(|| path.to_owned())
+            }
             None => marker
                 .strip_prefix("default:")
-                .filter(|path| !path.is_empty())
+                .filter(|path| Path::new(path).is_absolute())
                 .map(str::to_owned),
         }
     }
+}
+
+fn matches_relative_source(absolute: &str, saved: &str) -> bool {
+    let saved = Path::new(saved);
+    !saved.as_os_str().is_empty() && !saved.is_absolute() && Path::new(absolute).ends_with(saved)
 }
 
 #[test]
@@ -374,7 +399,7 @@ fn first_start_without_legacy_source_records_completion() {
     };
     let marker = options.initial_marker(|| Ok(None)).unwrap();
     assert_eq!(marker, "done");
-    assert_eq!(options.pending_source(&marker), None);
+    assert_eq!(options.pending_source(&marker, false), None);
 }
 
 #[test]
@@ -383,11 +408,24 @@ fn legacy_marker_without_source_requires_explicit_path() {
         enabled: true,
         ..Default::default()
     };
-    assert_eq!(options.pending_source("default"), None);
-    options.db_path_override = Some("verified.sqlite".to_owned());
+    assert_eq!(options.pending_source("default", false), None);
+    let relative = "verified.sqlite".to_owned();
+    options.db_path_override = Some(relative);
+    let absolute = options.absolute_source().unwrap().unwrap();
+    assert!(Path::new(&absolute).is_absolute());
+    options.db_path_override = Some(absolute.clone());
+    assert_eq!(options.pending_source("default", false), None);
     assert_eq!(
-        options.pending_source("default").as_deref(),
-        Some("verified.sqlite")
+        options.pending_source("explicit:verified.sqlite", false),
+        None
+    );
+    assert_eq!(
+        options.pending_source("default", true).as_deref(),
+        Some(absolute.as_str())
+    );
+    assert_eq!(
+        options.pending_source("explicit:verified.sqlite", true),
+        Some(absolute)
     );
 }
 
@@ -439,8 +477,9 @@ impl DatastoreWorker {
     fn windows_recovery_source(
         &self,
         ds: &DatastoreInstance,
-        conn: &Connection,
+        conn: &Transaction<'_>,
         first_import_source: Option<&str>,
+        confirmed_absolute: bool,
     ) -> Result<(bool, Option<String>), DatastoreError> {
         let value = match ds.get_key_value(conn, WINDOWS_PYTHON_RECOVERY_KEY) {
             Ok(value) if value == "done" => return Ok((false, None)),
@@ -450,6 +489,15 @@ impl DatastoreWorker {
         };
         let override_source = self.legacy_import_opts.db_path_override.as_deref();
         let requested = first_import_source.or(override_source);
+        if !self.legacy_import_opts.enabled {
+            return if value == "pending" {
+                Ok((true, None))
+            } else {
+                Err(DatastoreError::InternalError(
+                    "Pending Windows recovery is required before writes".into(),
+                ))
+            };
+        }
         if value == "pending" {
             let source = if let Some(path) = requested {
                 Some(path.to_owned())
@@ -470,7 +518,22 @@ impl DatastoreWorker {
             return Ok((true, source));
         }
         match value.strip_prefix("pending:") {
-            Some(path) if !path.is_empty() && requested.is_none_or(|source| source == path) => {
+            Some(path)
+                if Path::new(path).is_absolute()
+                    && requested.is_none_or(|source| source == path) =>
+            {
+                Ok((true, Some(path.to_owned())))
+            }
+            Some(old)
+                if confirmed_absolute
+                    && requested.is_some_and(|path| matches_relative_source(path, old)) =>
+            {
+                let path = requested.unwrap();
+                ds.insert_key_value(
+                    conn,
+                    WINDOWS_PYTHON_RECOVERY_KEY,
+                    &format!("pending:{path}"),
+                )?;
                 Ok((true, Some(path.to_owned())))
             }
             _ => Err(DatastoreError::InternalError(
@@ -485,6 +548,21 @@ impl DatastoreWorker {
             DatastoreMethod::FileReadOnly(_) | DatastoreMethod::FileReader(_)
         );
         self.reader = matches!(&method, DatastoreMethod::FileReader(_));
+
+        let confirmed_absolute = self
+            .legacy_import_opts
+            .db_path_override
+            .as_deref()
+            .is_some_and(|path| Path::new(path).is_absolute());
+        if !read_only && self.legacy_import_opts.enabled {
+            match self.legacy_import_opts.absolute_source() {
+                Ok(source) => self.legacy_import_opts.db_path_override = source,
+                Err(_) => {
+                    error!("Unable to resolve absolute legacy source path");
+                    return;
+                }
+            }
+        }
 
         // Open SQLite connection
         let mut conn = match &method {
@@ -567,13 +645,23 @@ impl DatastoreWorker {
         } else {
             DatastoreInstance::new(&conn, !read_only).unwrap()
         };
-        let pending_source = if read_only {
-            None
+        let (pending_source, python_recovery_pending, recovery_source) = if read_only {
+            (None, false, None)
         } else {
-            match ds.get_key_value(&conn, LEGACY_PENDING_KEY) {
+            let marker_tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(_) => {
+                    error!("Unable to lock legacy recovery state");
+                    return;
+                }
+            };
+            let pending = match ds.get_key_value(&marker_tx, LEGACY_PENDING_KEY) {
                 Ok(value) if value == "done" => None,
                 Ok(value) => {
-                    let Some(source) = self.legacy_import_opts.pending_source(&value) else {
+                    let Some(source) = self
+                        .legacy_import_opts
+                        .pending_source(&value, confirmed_absolute)
+                    else {
                         if value == "default" {
                             error!("Pending legacy import predates source tracking; verify the original database and specify it using --import-legacy --legacy-dbpath");
                         } else {
@@ -583,6 +671,23 @@ impl DatastoreWorker {
                         }
                         return;
                     };
+                    if value == "default"
+                        || value
+                            .strip_prefix("explicit:")
+                            .is_some_and(|path| !Path::new(path).is_absolute())
+                    {
+                        if ds
+                            .insert_key_value(
+                                &marker_tx,
+                                LEGACY_PENDING_KEY,
+                                &format!("explicit:{source}"),
+                            )
+                            .is_err()
+                        {
+                            error!("Unable to persist the confirmed legacy source");
+                            return;
+                        }
+                    }
                     Some(source)
                 }
                 Err(DatastoreError::NoSuchKey(_)) => None,
@@ -590,28 +695,30 @@ impl DatastoreWorker {
                     error!("Unable to read legacy import state");
                     return;
                 }
+            };
+            let (recovery_pending, recovery) = match self.windows_recovery_source(
+                &ds,
+                &marker_tx,
+                pending.as_deref(),
+                confirmed_absolute,
+            ) {
+                Ok(state) => state,
+                Err(_) => {
+                    error!("Unable to resolve Windows Python recovery state; verify the original source and import configuration");
+                    return;
+                }
+            };
+            if marker_tx.commit().is_err() {
+                error!("Unable to commit legacy recovery state");
+                return;
             }
+            (pending, recovery_pending, recovery)
         };
 
         // Load persisted privacy filters before serving inserts. The engine
         // starts empty; without this, rules saved in a previous process sit
         // unused until something happens to send RefreshPrivacyFilter.
         self.reload_privacy_engine(&ds, &conn);
-
-        // A durable migration request survives a process dying between path
-        // resolution and actual Python import (including embedded/Tauri startup).
-        let (python_recovery_pending, recovery_source) =
-            if !read_only && self.legacy_import_opts.enabled {
-                match self.windows_recovery_source(&ds, &conn, pending_source.as_deref()) {
-                    Ok(state) => state,
-                    Err(_) => {
-                        error!("Unable to resolve Windows Python recovery state");
-                        return;
-                    }
-                }
-            } else {
-                (false, None)
-            };
 
         // Ensure legacy import
         let legacy_pending = pending_source.is_some();
@@ -627,66 +734,96 @@ impl DatastoreWorker {
                     panic!("Unable to start immediate transaction on SQLite database! {err}")
                 }
             };
-            let mut import_committed = false;
-            match ds.ensure_legacy_import(
-                &transaction,
-                pending_source
-                    .as_deref()
-                    .or(recovery_source.as_deref())
-                    .or(self.legacy_import_opts.db_path_override.as_deref()),
-                true,
+            // Writer, стартовавший между двумя транзакциями, мог завершить
+            // импорт. Перечитываем состояние под той же блокировкой, что и запись.
+            let observed = |pending: bool, key: &str| {
+                if !pending {
+                    Ok(false)
+                } else {
+                    ds.get_key_value(&transaction, key)
+                        .map(|value| value != "done")
+                }
+            };
+            let (legacy_required, recovery_required) = match (
+                observed(legacy_pending, LEGACY_PENDING_KEY),
+                observed(python_recovery_pending, WINDOWS_PYTHON_RECOVERY_KEY),
             ) {
-                Ok(imported) => {
-                    let marked = if !imported && (legacy_pending || python_recovery_pending) {
-                        Err(DatastoreError::InternalError(
-                            "Selected legacy source unavailable".into(),
-                        ))
-                    } else if legacy_pending {
-                        ds.insert_key_value(&transaction, LEGACY_PENDING_KEY, "done")
-                    } else {
-                        Ok(())
-                    }
-                    .and_then(|()| {
-                        if python_recovery_pending {
-                            ds.insert_key_value(&transaction, WINDOWS_PYTHON_RECOVERY_KEY, "done")
+                (Ok(legacy), Ok(recovery)) => (legacy, recovery),
+                _ => {
+                    error!("Unable to recheck pending legacy recovery");
+                    return;
+                }
+            };
+            if (legacy_pending || python_recovery_pending) && !legacy_required && !recovery_required
+            {
+                drop(transaction);
+                ds = DatastoreInstance::new(&conn, false).unwrap();
+            } else {
+                let mut import_committed = false;
+                match ds.ensure_legacy_import(
+                    &transaction,
+                    pending_source
+                        .as_deref()
+                        .or(recovery_source.as_deref())
+                        .or(self.legacy_import_opts.db_path_override.as_deref()),
+                    true,
+                ) {
+                    Ok(imported) => {
+                        let marked = if !imported && (legacy_required || recovery_required) {
+                            Err(DatastoreError::InternalError(
+                                "Selected legacy source unavailable".into(),
+                            ))
+                        } else if legacy_required {
+                            ds.insert_key_value(&transaction, LEGACY_PENDING_KEY, "done")
                         } else {
                             Ok(())
                         }
-                    });
-                    match marked {
-                        Ok(()) => {
-                            if let Err(err) = transaction.commit() {
-                                error!("Failed to commit legacy import transaction: {err}");
+                        .and_then(|()| {
+                            if recovery_required {
+                                ds.insert_key_value(
+                                    &transaction,
+                                    WINDOWS_PYTHON_RECOVERY_KEY,
+                                    "done",
+                                )
                             } else {
-                                import_committed = true;
+                                Ok(())
                             }
-                        }
-                        Err(err) => {
-                            // A panic here would kill the worker and leave the
-                            // datastore unusable. Roll the import back with the
-                            // marker so the still-pending request retries on the
-                            // next start.
-                            error!(
+                        });
+                        match marked {
+                            Ok(()) => {
+                                if let Err(err) = transaction.commit() {
+                                    error!("Failed to commit legacy import transaction: {err}");
+                                } else {
+                                    import_committed = true;
+                                }
+                            }
+                            Err(err) => {
+                                // A panic here would kill the worker and leave the
+                                // datastore unusable. Roll the import back with the
+                                // marker so the still-pending request retries on the
+                                // next start.
+                                error!(
                                 "Failed to finalize legacy import state (rolling back): {err:?}"
                             );
-                            drop(transaction);
+                                drop(transaction);
+                            }
                         }
                     }
+                    Err(err) => {
+                        error!("Failed to do legacy import (rolling back): {:?}", err);
+                        drop(transaction);
+                    }
                 }
-                Err(err) => {
-                    error!("Failed to do legacy import (rolling back): {:?}", err);
-                    drop(transaction);
-                }
-            }
-            if (legacy_pending || python_recovery_pending) && !import_committed {
-                error!(
+                if (legacy_required || recovery_required) && !import_committed {
+                    error!(
                     "Required legacy import did not commit; retry required before serving writes"
                 );
-                return;
+                    return;
+                }
+                // Both create_bucket and ensure_legacy_import mutate caches before
+                // commit. Rebuild them after rollback/commit, never serve phantom rows.
+                ds = DatastoreInstance::new(&conn, false).unwrap();
             }
-            // Both create_bucket and ensure_legacy_import mutate caches before
-            // commit. Rebuild them after rollback/commit, never serve phantom rows.
-            ds = DatastoreInstance::new(&conn, false).unwrap();
         }
 
         // BEGIN IMMEDIATE takes a reserved (write) lock. On a read-only

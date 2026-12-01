@@ -118,3 +118,30 @@ fn default_import_waits_for_the_source_selected_before_restart() {
     );
     writer.close();
 }
+
+#[test]
+fn disabling_auto_import_does_not_skip_a_selected_windows_recovery_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp
+        .path()
+        .join("target.sqlite")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let marker = format!("pending:{}", temp.path().join("source.sqlite").display());
+    let writer = Datastore::new(target.clone(), false);
+    writer
+        .set_key_value_and_commit("windows_python_recovery", &marker)
+        .unwrap();
+    writer.close();
+
+    let writer = Datastore::new(target.clone(), false);
+    assert!(writer.get_buckets().is_err());
+    writer.close();
+    let reader = Datastore::open_reader(target).unwrap();
+    assert_eq!(
+        reader.get_key_value("windows_python_recovery").unwrap(),
+        marker
+    );
+    reader.close();
+}
