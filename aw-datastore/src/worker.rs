@@ -13,6 +13,7 @@ use chrono::Utc;
 use rusqlite::Connection;
 use rusqlite::DropBehavior;
 use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 
@@ -249,6 +250,22 @@ pub enum Response {
     Count(i64),
     KeyValue(String),
     KeyValues(HashMap<String, String>),
+    DurableReceipt(DurableReceipt),
+}
+
+/// Результат одной атомарно зафиксированной v1-операции. Идентификаторы
+/// представлены строками, чтобы сохранять точность в JavaScript.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DurableReceipt {
+    pub request_id: String,
+    pub accepted: usize,
+    pub event_ids: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum DurableMutation {
+    Events(Vec<Event>),
+    Heartbeat(Event, f64),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -269,6 +286,9 @@ pub enum Command {
     InsertEvents(String, Vec<Event>),
     FilterEvents(String, Vec<Event>),
     Heartbeat(String, Event, f64),
+    InitializeDurable(),
+    DurableWrite(String, String, String, DurableMutation),
+    GetDurableReceipt(String, String),
     GetEvent(String, i64),
     GetEvents(
         String,
@@ -435,6 +455,7 @@ struct DatastoreWorker {
     quit: bool,
     uncommitted_events: usize,
     commit: bool,
+    rollback: bool,
     last_heartbeat: HashMap<String, Option<Event>>,
     privacy_engine: PrivacyFilterEngine,
     /// `FileReader`: a bucket missing from the cache may have been created by
@@ -450,6 +471,7 @@ impl DatastoreWorker {
             quit: false,
             uncommitted_events: 0,
             commit: false,
+            rollback: false,
             last_heartbeat: HashMap::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
@@ -663,7 +685,9 @@ impl DatastoreWorker {
                         .pending_source(&value, confirmed_absolute)
                     else {
                         if value == "default" {
-                            error!("Pending legacy import predates source tracking; verify the original database and specify it using --import-legacy --legacy-dbpath");
+                            error!(
+                                "Pending legacy import predates source tracking; verify the original database and specify it using --import-legacy --legacy-dbpath"
+                            );
                         } else {
                             error!(
                                 "Pending legacy import requires the original source configuration"
@@ -704,7 +728,9 @@ impl DatastoreWorker {
             ) {
                 Ok(state) => state,
                 Err(_) => {
-                    error!("Unable to resolve Windows Python recovery state; verify the original source and import configuration");
+                    error!(
+                        "Unable to resolve Windows Python recovery state; verify the original source and import configuration"
+                    );
                     return;
                 }
             };
@@ -803,8 +829,8 @@ impl DatastoreWorker {
                                 // marker so the still-pending request retries on the
                                 // next start.
                                 error!(
-                                "Failed to finalize legacy import state (rolling back): {err:?}"
-                            );
+                                    "Failed to finalize legacy import state (rolling back): {err:?}"
+                                );
                                 drop(transaction);
                             }
                         }
@@ -816,8 +842,8 @@ impl DatastoreWorker {
                 }
                 if (legacy_required || recovery_required) && !import_committed {
                     error!(
-                    "Required legacy import did not commit; retry required before serving writes"
-                );
+                        "Required legacy import did not commit; retry required before serving writes"
+                    );
                     return;
                 }
                 // Both create_bucket and ensure_legacy_import mutate caches before
@@ -856,10 +882,11 @@ impl DatastoreWorker {
             // view) and not a durable re-query (a read error would leave the
             // uncommitted engine in place: fail-open after a rolled-back delete).
             let privacy_engine_at_tx_start = self.privacy_engine.clone();
-            tx.set_drop_behavior(DropBehavior::Commit);
+            tx.set_drop_behavior(DropBehavior::Rollback);
 
             self.uncommitted_events = 0;
             self.commit = false;
+            self.rollback = false;
             // Commands that force a commit are acknowledged only after it
             // succeeds. Other commands can return before the batch commits.
             let mut deferred_ack = None;
@@ -913,7 +940,12 @@ impl DatastoreWorker {
                 "Committing DB! Force commit {}, {} uncommitted events",
                 self.commit, self.uncommitted_events
             );
-            match tx.commit() {
+            let commit_result = if self.rollback {
+                tx.rollback().and(Err(rusqlite::Error::InvalidQuery))
+            } else {
+                tx.commit()
+            };
+            match commit_result {
                 Ok(_) => {
                     // Before acking Close: the caller may exit right after.
                     if self.quit && !read_only {
@@ -939,6 +971,11 @@ impl DatastoreWorker {
                     // connection is not enough: if that read fails, keep-on-error would
                     // preserve the uncommitted engine (empty after a rolled-back delete).
                     self.privacy_engine = privacy_engine_at_tx_start;
+                    // Восстановить кэш только из durable состояния после rollback.
+                    self.last_heartbeat.clear();
+                    if ds.reload_buckets(&conn).is_err() {
+                        self.quit = true;
+                    }
                     if let Some((sender, _)) = deferred_ack.take() {
                         sender.respond(Err(DatastoreError::InternalError(format!(
                             "Failed to commit datastore transaction: {err}"
@@ -987,6 +1024,61 @@ impl DatastoreWorker {
             }
         }
         match request {
+            Command::InitializeDurable() => {
+                let journal: String = tx
+                    .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                    .map_err(durable_sql_error)?;
+                let synchronous: i64 = tx
+                    .pragma_query_value(None, "synchronous", |row| row.get(0))
+                    .map_err(durable_sql_error)?;
+                if journal != "wal" || synchronous != 2 {
+                    return Err(DatastoreError::InternalError(
+                        "Durable writer requires WAL and synchronous=FULL".into(),
+                    ));
+                }
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS aw_v1_receipts (
+                    bucketrow INTEGER NOT NULL,
+                    request_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    receipt TEXT NOT NULL,
+                    PRIMARY KEY (bucketrow, request_id)
+                ) WITHOUT ROWID",
+                )
+                .map_err(durable_sql_error)?;
+                self.commit = true;
+                Ok(Response::Empty())
+            }
+            Command::DurableWrite(bucket, request_id, fingerprint, mutation) => {
+                self.commit = true;
+                tx.execute_batch("SAVEPOINT aw_v1_write")
+                    .map_err(durable_sql_error)?;
+                let result =
+                    self.durable_write(ds, tx, &bucket, &request_id, &fingerprint, mutation);
+                if result.is_err() {
+                    let rollback = tx.execute_batch("ROLLBACK TO aw_v1_write; RELEASE aw_v1_write");
+                    self.last_heartbeat.remove(&bucket);
+                    if rollback.is_err() || ds.reload_buckets(tx).is_err() {
+                        self.rollback = true;
+                        return Err(DatastoreError::InternalError(
+                            "Durable write rollback failed".into(),
+                        ));
+                    }
+                } else if let Err(error) = tx.execute_batch("RELEASE aw_v1_write") {
+                    self.rollback = true;
+                    return Err(durable_sql_error(error));
+                }
+                result.map(Response::DurableReceipt)
+            }
+            Command::GetDurableReceipt(bucket, request_id) => {
+                let row = ds
+                    .get_bucket(&bucket)?
+                    .bid
+                    .ok_or_else(|| DatastoreError::NoSuchBucket(bucket.clone()))?;
+                read_durable_receipt(tx, row, &request_id)?
+                    .map(|(_, receipt)| Response::DurableReceipt(receipt))
+                    .ok_or(DatastoreError::NoSuchKey(request_id))
+            }
             Command::ReloadBuckets() => match ds.reload_buckets(tx) {
                 Ok(()) => Ok(Response::Empty()),
                 Err(e) => Err(e),
@@ -1232,6 +1324,96 @@ impl DatastoreWorker {
             }
         }
     }
+
+    fn durable_write(
+        &mut self,
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+        bucket: &str,
+        request_id: &str,
+        fingerprint: &str,
+        mutation: DurableMutation,
+    ) -> Result<DurableReceipt, DatastoreError> {
+        let row = ds
+            .get_bucket(bucket)?
+            .bid
+            .ok_or_else(|| DatastoreError::NoSuchBucket(bucket.into()))?;
+        if let Some((previous, receipt)) = read_durable_receipt(tx, row, request_id)? {
+            if previous != fingerprint {
+                return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+            }
+            return Ok(receipt);
+        }
+        let (accepted, stored) = match mutation {
+            DurableMutation::Events(events) => {
+                let accepted = events.len();
+                let filtered = self.privacy_engine.filter_events(bucket, events);
+                self.last_heartbeat.remove(bucket);
+                (accepted, ds.insert_events(tx, bucket, filtered)?)
+            }
+            DurableMutation::Heartbeat(event, pulsetime) => {
+                // A late heartbeat must not replace the chronologically latest
+                // event in the cache used by the next native request.
+                self.last_heartbeat.remove(bucket);
+                let stored = match self.privacy_engine.filter_event(bucket, event) {
+                    Some(event) => vec![ds.heartbeat(
+                        tx,
+                        bucket,
+                        event,
+                        pulsetime,
+                        &mut self.last_heartbeat,
+                    )?],
+                    None => Vec::new(),
+                };
+                (1, stored)
+            }
+        };
+        let event_ids = stored
+            .iter()
+            .map(|event| {
+                event
+                    .id
+                    .map(|id| id.to_string())
+                    .ok_or_else(|| DatastoreError::InternalError("Stored event has no ID".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let receipt = DurableReceipt {
+            request_id: request_id.into(),
+            accepted,
+            event_ids,
+        };
+        let encoded = serde_json::to_string(&receipt).map_err(|_| {
+            DatastoreError::InternalError("Unable to encode durable receipt".into())
+        })?;
+        tx.execute("INSERT INTO aw_v1_receipts (bucketrow, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![row, request_id, fingerprint, encoded]).map_err(durable_sql_error)?;
+        Ok(receipt)
+    }
+}
+
+fn durable_sql_error(error: rusqlite::Error) -> DatastoreError {
+    DatastoreError::InternalError(format!(
+        "Durable SQLite operation failed: {:?}",
+        error.sqlite_error_code()
+    ))
+}
+
+fn read_durable_receipt(
+    conn: &Connection,
+    bucketrow: i64,
+    request_id: &str,
+) -> Result<Option<(String, DurableReceipt)>, DatastoreError> {
+    let row: Option<(String, String)> = conn.query_row(
+        "SELECT fingerprint, receipt FROM aw_v1_receipts WHERE bucketrow = ?1 AND request_id = ?2",
+        rusqlite::params![bucketrow, request_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(durable_sql_error)?;
+    row.map(|(fingerprint, receipt)| {
+        let receipt = serde_json::from_str(&receipt)
+            .map_err(|_| DatastoreError::InternalError("Invalid durable receipt".into()))?;
+        Ok((fingerprint, receipt))
+    })
+    .transpose()
 }
 
 impl Datastore {
@@ -1588,6 +1770,43 @@ impl Datastore {
     pub fn force_commit(&self) -> Result<(), DatastoreError> {
         let cmd = Command::ForceCommit();
         _unwrap_empty_response(self.request(cmd)?)
+    }
+
+    pub fn initialize_durable(&self) -> Result<(), DatastoreError> {
+        _unwrap_empty_response(self.request(Command::InitializeDurable())?)
+    }
+
+    pub fn durable_write(
+        &self,
+        bucket: &str,
+        request_id: &str,
+        fingerprint: &str,
+        mutation: DurableMutation,
+    ) -> Result<DurableReceipt, DatastoreError> {
+        match self.request(Command::DurableWrite(
+            bucket.into(),
+            request_id.into(),
+            fingerprint.into(),
+            mutation,
+        ))? {
+            Response::DurableReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid durable write response".into(),
+            )),
+        }
+    }
+
+    pub fn get_durable_receipt(
+        &self,
+        bucket: &str,
+        request_id: &str,
+    ) -> Result<DurableReceipt, DatastoreError> {
+        match self.request(Command::GetDurableReceipt(bucket.into(), request_id.into()))? {
+            Response::DurableReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid durable receipt response".into(),
+            )),
+        }
     }
 
     pub fn get_key_values(&self, pattern: &str) -> Result<HashMap<String, String>, DatastoreError> {

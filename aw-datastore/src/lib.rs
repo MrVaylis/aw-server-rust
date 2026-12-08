@@ -31,6 +31,7 @@ pub use self::datastore::NEWEST_DB_VERSION;
 
 pub use self::worker::Datastore;
 pub use self::worker::LegacyImportOptions;
+pub use self::worker::{DurableMutation, DurableReceipt};
 
 #[derive(Clone)]
 pub enum DatastoreMethod {
