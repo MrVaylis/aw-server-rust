@@ -297,6 +297,13 @@ pub enum Command {
         Option<u64>,
         bool,
     ),
+    GetEventPage(
+        String,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        u64,
+        Option<crate::EventCursor>,
+    ),
     GetEventCount(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>),
     DeleteEventsById(String, Vec<i64>),
     ForceCommit(),
@@ -321,6 +328,7 @@ impl Command {
             Command::GetBucket(id)
             | Command::GetEvent(id, _)
             | Command::GetEvents(id, ..)
+            | Command::GetEventPage(id, ..)
             | Command::GetEventCount(id, ..) => Some(id),
             _ => None,
         }
@@ -1216,6 +1224,9 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
+            Command::GetEventPage(bucket, start, end, limit, after) => ds
+                .get_event_page(tx, &bucket, start, end, limit, after)
+                .map(Response::EventList),
             Command::DeleteEventsById(bucketname, event_ids) => {
                 // The cached last event may be one of the deleted events; a
                 // heartbeat merging into it would update a missing row. Drop
@@ -1750,6 +1761,28 @@ impl Datastore {
         match self.request(cmd)? {
             Response::Count(n) => Ok(n),
             _ => panic!("Invalid response"),
+        }
+    }
+
+    pub fn get_event_page(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: u64,
+        after: Option<crate::EventCursor>,
+    ) -> Result<Vec<Event>, DatastoreError> {
+        match self.request(Command::GetEventPage(
+            bucket_id.to_owned(),
+            start,
+            end,
+            limit,
+            after,
+        ))? {
+            Response::EventList(events) => Ok(events),
+            _ => Err(DatastoreError::InternalError(
+                "Unexpected page response".to_owned(),
+            )),
         }
     }
 

@@ -343,6 +343,14 @@ enum EventRead {
     UnclippedStrict,
 }
 
+/// Ключ продолжения выдачи по исходным, необрезанным границам события.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventCursor {
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub id: i64,
+}
+
 pub struct DatastoreInstance {
     buckets_cache: HashMap<String, Bucket>,
     /// `(count, max id, names)` of the buckets table when `buckets_cache` was
@@ -1447,6 +1455,60 @@ impl DatastoreInstance {
         )
     }
 
+    /// Ограниченная выдача исходных событий с keyset-пагинацией. Повреждение
+    /// любой выбранной строки прерывает чтение вместо частичного результата.
+    pub fn get_event_page(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: u64,
+        after: Option<EventCursor>,
+    ) -> Result<Vec<Event>, DatastoreError> {
+        let bucket = self.get_bucket(bucket_id)?;
+        if filter_excludes_everything(start, end) || start.zip(end).is_some_and(|(a, b)| a > b) {
+            return Ok(Vec::new());
+        }
+        let start = start.map_or(i64::MIN, filter_nanos);
+        let end = end.map_or(i64::MAX, filter_nanos);
+        let limit = i64::try_from(limit)
+            .map_err(|_| DatastoreError::InvalidEvent("invalid page limit".to_owned()))?;
+        let source = events_source(
+            self.db_version,
+            prefer_endtime_index(&bucket, start, end, Some(limit as u64)),
+        );
+        let sql = format!(
+            "SELECT id, starttime, endtime, data FROM {source}
+             WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3
+               AND (?5 IS NULL OR starttime < ?5 OR (starttime = ?5 AND
+                    (endtime > ?6 OR (endtime = ?6 AND id > ?7))))
+             ORDER BY starttime DESC, endtime ASC, id ASC LIMIT ?4"
+        );
+        let operational = |error| DatastoreError::InternalError(format!("Event page: {error}"));
+        let mut stmt = conn.prepare_cached(&sql).map_err(operational)?;
+        let mut rows = stmt
+            .query(rusqlite::params![
+                bucket.bid.unwrap(),
+                start,
+                end,
+                limit,
+                after.map(|cursor| cursor.start_ns),
+                after.map(|cursor| cursor.end_ns),
+                after.map(|cursor| cursor.id),
+            ])
+            .map_err(operational)?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(operational)? {
+            events.push(parse_event_row(row, None).map_err(|error| {
+                DatastoreError::CorruptEvent(format!(
+                    "Corrupt event in bucket {bucket_id}: {error}"
+                ))
+            })?);
+        }
+        Ok(events)
+    }
+
     pub fn get_event_count(
         &self,
         conn: &Connection,
@@ -1796,6 +1858,63 @@ impl DatastoreInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_page_handles_ties_and_propagates_corruption() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        let bucket = Bucket {
+            id: "paged".to_owned(),
+            _type: "test".to_owned(),
+            client: "test".to_owned(),
+            hostname: "test".to_owned(),
+            bid: None,
+            created: None,
+            data: Default::default(),
+            metadata: Default::default(),
+            events: None,
+            last_updated: None,
+        };
+        ds.create_bucket(&conn, bucket).unwrap();
+        let bid = ds.get_bucket("paged").unwrap().bid.unwrap();
+        for (id, start, end) in [(1, 10, 11), (2, 10, 11), (3, 10, 12), (4, 9, 15)] {
+            conn.execute(
+                "INSERT INTO events (id, bucketrow, starttime, endtime, data) VALUES (?1, ?2, ?3, ?4, '{}')",
+                params![id, bid, start, end],
+            ).unwrap();
+        }
+        let first = ds
+            .get_event_page(&conn, "paged", None, None, 2, None)
+            .unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|event| event.id.unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let after = EventCursor {
+            start_ns: 10,
+            end_ns: 11,
+            id: 2,
+        };
+        let second = ds
+            .get_event_page(&conn, "paged", None, None, 2, Some(after))
+            .unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .map(|event| event.id.unwrap())
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
+        conn.execute("UPDATE events SET data = 'invalid' WHERE id = 3", [])
+            .unwrap();
+        assert!(matches!(
+            ds.get_event_page(&conn, "paged", None, None, 2, Some(after)),
+            Err(DatastoreError::CorruptEvent(_))
+        ));
+    }
 
     #[test]
     fn strict_event_read_propagates_sqlite_step_errors() {
