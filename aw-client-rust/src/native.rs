@@ -118,6 +118,34 @@ impl PreparedWrite {
     pub fn body_len(&self) -> usize {
         self.body.len()
     }
+
+    #[cfg(feature = "agent")]
+    pub(crate) fn event_payload(&self) -> Result<(&str, &[u8]), NativeError> {
+        if self.endpoint != "events" {
+            return Err(NativeError::InvalidRequest);
+        }
+        Ok((&self.bucket, &self.body))
+    }
+
+    #[cfg(feature = "agent")]
+    pub(crate) fn restore_events(bucket: &str, body: &[u8]) -> Result<Self, NativeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Payload {
+            request_id: String,
+            events: Vec<Event>,
+        }
+        if body.len() > MAX_BODY_BYTES {
+            return Err(NativeError::InvalidRequest);
+        }
+        let payload: Payload =
+            serde_json::from_slice(body).map_err(|_| NativeError::InvalidRequest)?;
+        let write = Self::events(bucket, &payload.request_id, &payload.events)?;
+        if write.body != body {
+            return Err(NativeError::InvalidRequest);
+        }
+        Ok(write)
+    }
 }
 
 fn valid_key(value: &str, max: usize) -> bool {
@@ -161,6 +189,7 @@ struct InfoAck {
     #[serde(flatten)]
     envelope: Envelope,
     durable_writes: bool,
+    profile_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,14 +233,38 @@ impl WriteAck {
 pub struct NativeClient {
     client: Client,
     base: Url,
+    profile_id: Option<String>,
+}
+
+pub fn valid_profile_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl NativeClient {
     pub fn new(port: u16) -> Result<Self, NativeError> {
+        Self::connect(port, None)
+    }
+
+    pub fn for_profile(port: u16, profile_id: &str) -> Result<Self, NativeError> {
+        if !valid_profile_id(profile_id) {
+            return Err(NativeError::InvalidRequest);
+        }
+        Self::connect(port, Some(profile_id.to_owned()))
+    }
+
+    fn connect(port: u16, profile_id: Option<String>) -> Result<Self, NativeError> {
         if port == 0 {
             return Err(NativeError::InvalidRequest);
         }
-        let base = Url::parse(&format!("http://127.0.0.1:{port}/api/v1/"))
+        let route = if profile_id.is_some() {
+            "profile-bound/"
+        } else {
+            ""
+        };
+        let base = Url::parse(&format!("http://127.0.0.1:{port}/api/v1/{route}"))
             .map_err(|_| NativeError::InvalidRequest)?;
         let client = Client::builder()
             .no_proxy()
@@ -220,7 +273,15 @@ impl NativeClient {
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| NativeError::Transport)?;
-        Ok(Self { client, base })
+        Ok(Self {
+            client,
+            base,
+            profile_id,
+        })
+    }
+
+    pub fn expected_profile(&self) -> Option<&str> {
+        self.profile_id.as_deref()
     }
 
     fn request<T: serde::de::DeserializeOwned>(
@@ -235,6 +296,9 @@ impl NativeClient {
             .pop_if_empty()
             .extend(segments);
         let mut request = self.client.request(method, url);
+        if let Some(id) = &self.profile_id {
+            request = request.header("X-AW-Profile-Id", id);
+        }
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -247,10 +311,33 @@ impl NativeClient {
     pub fn verify_durable(&self) -> Result<(), NativeError> {
         let ack: InfoAck = self.request(Method::GET, &["info"], None)?;
         ack.envelope.verify()?;
-        if !ack.durable_writes {
+        if !ack.durable_writes
+            || self
+                .expected_profile()
+                .is_some_and(|id| ack.profile_id.as_deref() != Some(id))
+        {
             return Err(NativeError::InvalidAck);
         }
         Ok(())
+    }
+
+    /// Явное обнаружение идентичности перед созданием новой локальной очереди.
+    /// Существующая очередь сохраняет исходный идентификатор при reconnect.
+    pub fn profile_identity(&self) -> Result<String, NativeError> {
+        let ack: InfoAck = self.request(Method::GET, &["info"], None)?;
+        ack.envelope.verify()?;
+        let id = ack
+            .profile_id
+            .filter(|id| valid_profile_id(id))
+            .ok_or(NativeError::InvalidAck)?;
+        if !ack.durable_writes
+            || self
+                .expected_profile()
+                .is_some_and(|expected| expected != id)
+        {
+            return Err(NativeError::InvalidAck);
+        }
+        Ok(id)
     }
 
     /// Повторное создание допустимо только при совпадении metadata.
@@ -340,8 +427,10 @@ mod tests {
         assert_eq!(write.request_id(), "stable-1");
         assert_eq!(write.clone().body, write.body);
         assert!(PreparedWrite::events("local.test", "stable-1", &[]).is_err());
-        assert!(PreparedWrite::events("local/test", "stable-1", &[event.clone()]).is_err());
-        assert!(PreparedWrite::events("..", "stable-1", &[event.clone()]).is_err());
+        assert!(
+            PreparedWrite::events("local/test", "stable-1", std::slice::from_ref(&event)).is_err()
+        );
+        assert!(PreparedWrite::events("..", "stable-1", std::slice::from_ref(&event)).is_err());
         assert!(PreparedWrite::events("local.test", "stable-1", &vec![event.clone(); 17]).is_err());
         assert!(PreparedWrite::heartbeat("local.test", "stable-1", &event, f64::NAN).is_err());
         let mut large = event;
@@ -493,5 +582,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved["receipt"]["request_id"], "batch-1");
+
+        #[cfg(feature = "agent")]
+        {
+            use crate::agent_queue::{AgentQueue, QueueError};
+            let profile_id = client.profile_identity().unwrap();
+            let pinned = NativeClient::for_profile(port, &profile_id).unwrap();
+            pinned.verify_durable().unwrap();
+            let queue_path = engine.profile.join("agent-queue");
+            let mut queue = AgentQueue::initialize(&queue_path, &profile_id).unwrap();
+            let write =
+                PreparedWrite::events(bucket, "queued-1", std::slice::from_ref(&event)).unwrap();
+            assert!(queue.enqueue(&write).unwrap());
+            drop(queue);
+            let mut queue = AgentQueue::open(&queue_path).unwrap();
+            // Моделируем потерю ACK после успешной записи: очередь всё ещё
+            // содержит тот же immutable batch и повторяет его после restart.
+            let first_ack = pinned.send(&write).unwrap();
+            let child = engine.child.as_mut().unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let offline = queue.flush_one(&pinned);
+            assert!(matches!(
+                offline,
+                Err(QueueError::Native(NativeError::Transport))
+            ));
+            assert_eq!(queue.status().unwrap().pending_batches, 1);
+            engine.child = Some(command.spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pinned.verify_durable().is_err() {
+                assert!(engine.child.as_mut().unwrap().try_wait().unwrap().is_none());
+                assert!(Instant::now() < deadline, "engine restart timeout");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(pinned.profile_identity().unwrap(), profile_id);
+            assert_eq!(queue.flush_one(&pinned).unwrap(), Some(first_ack));
+            assert_eq!(queue.status().unwrap().pending_batches, 0);
+            assert!(queue.flush_one(&pinned).unwrap().is_none());
+
+            let wrong_id = if profile_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            } else {
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            };
+            let mut wrong_queue =
+                AgentQueue::initialize(&engine.profile.join("wrong-queue"), wrong_id).unwrap();
+            let wrong = NativeClient::for_profile(port, wrong_id).unwrap();
+            let write = PreparedWrite::events(bucket, "wrong-profile", &[event]).unwrap();
+            assert!(wrong_queue.enqueue(&write).unwrap());
+            assert!(matches!(
+                wrong_queue.flush_one(&wrong),
+                Err(QueueError::Native(NativeError::Http(StatusCode::CONFLICT)))
+            ));
+            assert_eq!(wrong_queue.status().unwrap().pending_batches, 1);
+        }
     }
 }

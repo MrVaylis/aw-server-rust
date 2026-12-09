@@ -5,6 +5,8 @@ extern crate reqwest;
 extern crate serde_json;
 extern crate tokio;
 
+#[cfg(feature = "agent")]
+pub mod agent_queue;
 pub mod blocking;
 pub mod classes;
 pub mod config;
