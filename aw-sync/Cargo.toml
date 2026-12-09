@@ -55,5 +55,5 @@ tempfile = "3"
 
 [features]
 default = ["cli"]
-cli = ["clap", "ctrlc", "dep:rusqlite"]
+cli = ["clap", "ctrlc", "dep:rusqlite", "dep:sha2"]
 sync-v2 = ["dep:zstd", "dep:sha2"]

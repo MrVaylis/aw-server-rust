@@ -28,6 +28,7 @@ mod accessmethod;
 mod dedupe;
 mod dirs;
 mod legacy_clean;
+mod native_copy;
 mod report;
 mod status;
 mod sync;
@@ -75,6 +76,8 @@ struct Opts {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Copy an explicitly selected interval between two local native profiles.
+    NativeCopy(native_copy::NativeCopy),
     /// Daemon subcommand
     /// Starts aw-sync as a daemon, which will sync every 5 minutes.
     Daemon {
@@ -206,6 +209,18 @@ fn parse_list(arg: &str) -> Result<Vec<String>, clap::Error> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let opts: Opts = Opts::parse();
+    if let Some(Commands::NativeCopy(ref args)) = opts.command {
+        if opts.host != "127.0.0.1"
+            || opts.port.is_some()
+            || opts.config.is_some()
+            || opts.profile.is_some()
+            || opts.testing
+            || opts.sync_dir.is_some()
+        {
+            return Err("native-copy uses its own explicit profile and port arguments".into());
+        }
+        return native_copy::run(args);
+    }
     let verbose = opts.verbose;
 
     info!("Started aw-sync...");
@@ -406,6 +421,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         Commands::Dedupe { bucket, dry_run } => dedupe::run_dedupe(&client, bucket, dry_run)?,
+        Commands::NativeCopy(_) => unreachable!("native copy is handled before legacy startup"),
     }
 
     // Needed to give the datastores some time to commit before program is shut down.

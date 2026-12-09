@@ -14,6 +14,24 @@ Was originally prototyped as a PR to aw-server: https://github.com/ActivityWatch
 
 ## Usage
 
+### Native local copy
+
+`aw-sync native-copy` explicitly copies events between two running native
+engines on loopback. Supply `--source-port`, `--source-profile`,
+`--destination-port`, `--destination-profile`, `--bucket`, `--start`, and
+`--end` (RFC 3339). Use `--dry-run` to validate and preview the copy without
+writing. Both durable profile identities must match the engines and differ
+from each other. Each invocation accepts at most 31 days, 256 events and
+8 MiB of prepared payloads; select a smaller interval when necessary.
+
+The destination is a separate origin-tagged bucket. Stable per-source-event
+request IDs and durable receipts prevent duplicate append on replay. A changed
+event under an already accepted ID produces a conflict; edits/deletes are not
+propagated. Count checks detect some concurrent changes, but source reads are
+not a transaction snapshot. Use a stable historical interval. This command
+does not start a daemon or use legacy sync folders, peers or cloud services.
+It is a local append-only native integration, not the full folder-sync protocol.
+
 The command that actually pulls and pushes today is a one-shot pass. Share the sync directory first (see below), then:
 
 ```sh
