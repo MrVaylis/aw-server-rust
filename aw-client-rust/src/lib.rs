@@ -8,6 +8,7 @@ extern crate tokio;
 pub mod blocking;
 pub mod classes;
 pub mod config;
+pub mod native;
 pub mod queries;
 pub mod queue;
 pub mod single_instance;
