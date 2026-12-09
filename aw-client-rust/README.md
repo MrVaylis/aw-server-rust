@@ -36,3 +36,8 @@ place it in shared or cloud-synchronized storage. The profile ID is a logical
 identity, not authentication. Copying an engine database copies its identity.
 Watchers, a resident supervisor, legacy profile migration and Notify/Sync/Desktop
 integration are outside this delivery slice.
+
+Native consumers can use `NativeClient::for_profile` for bounded bucket reads,
+event counts/pages, read-only Query DSL, notification opt-in, and verification
+of an engine with embedded WebUI. These methods require an explicitly selected
+durable profile and use `/api/v1/profile-bound/` without legacy fallback.

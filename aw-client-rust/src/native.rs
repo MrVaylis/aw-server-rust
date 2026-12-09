@@ -3,7 +3,8 @@
 use std::io::Read;
 use std::time::Duration;
 
-use aw_models::{Bucket, Event};
+use aw_models::{Bucket, Event, Query};
+use chrono::{DateTime, Utc};
 use reqwest::blocking::{Client, Response};
 use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde_json::{json, Map, Value};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_ACK_BYTES: usize = 64 * 1024;
+const MAX_EVENT_PAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NativeError {
@@ -190,6 +192,8 @@ struct InfoAck {
     envelope: Envelope,
     durable_writes: bool,
     profile_id: Option<String>,
+    #[serde(default)]
+    embedded_webui: bool,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +201,41 @@ struct BucketAck {
     #[serde(flatten)]
     envelope: Envelope,
     bucket: Bucket,
+}
+
+#[derive(Deserialize)]
+struct SettingAck {
+    #[serde(flatten)]
+    envelope: Envelope,
+    key: String,
+    value: bool,
+}
+
+#[derive(Deserialize)]
+struct QueryAck {
+    #[serde(flatten)]
+    envelope: Envelope,
+    results: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct CountAck {
+    #[serde(flatten)]
+    envelope: Envelope,
+    count: u64,
+}
+
+#[derive(Deserialize)]
+struct PageAck {
+    #[serde(flatten)]
+    envelope: Envelope,
+    events: Vec<Event>,
+    next_cursor: Option<String>,
+}
+
+pub struct NativeEventPage {
+    pub events: Vec<Event>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -290,11 +329,25 @@ impl NativeClient {
         segments: &[&str],
         body: Option<&[u8]>,
     ) -> Result<T, NativeError> {
+        self.request_bounded(method, segments, body, &[], MAX_ACK_BYTES)
+    }
+
+    fn request_bounded<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: Option<&[u8]>,
+        parameters: &[(&str, String)],
+        max_bytes: usize,
+    ) -> Result<T, NativeError> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| NativeError::InvalidRequest)?
             .pop_if_empty()
             .extend(segments);
+        if !parameters.is_empty() {
+            url.query_pairs_mut().extend_pairs(parameters);
+        }
         let mut request = self.client.request(method, url);
         if let Some(id) = &self.profile_id {
             request = request.header("X-AW-Profile-Id", id);
@@ -305,7 +358,150 @@ impl NativeClient {
                 .body(body.to_vec());
         }
         let response = request.send().map_err(|_| NativeError::Transport)?;
-        decode_response(response)
+        decode_response(response, max_bytes)
+    }
+
+    fn require_profile(&self) -> Result<(), NativeError> {
+        self.expected_profile()
+            .map(|_| ())
+            .ok_or(NativeError::InvalidRequest)
+    }
+
+    /// Явная проверка внешнего native engine для desktop shell.
+    pub fn verify_embedded_webui(&self) -> Result<(), NativeError> {
+        self.require_profile()?;
+        let ack: InfoAck = self.request(Method::GET, &["info"], None)?;
+        ack.envelope.verify()?;
+        if !ack.durable_writes
+            || !ack.embedded_webui
+            || ack.profile_id.as_deref() != self.expected_profile()
+        {
+            return Err(NativeError::InvalidAck);
+        }
+        Ok(())
+    }
+
+    /// Только явно разрешённые локальные уведомления. Отсутствие — false;
+    /// ошибка профиля или транспорта никогда не разрешает уведомление.
+    pub fn notifications_enabled(&self) -> Result<bool, NativeError> {
+        self.require_profile()?;
+        let ack: SettingAck =
+            match self.request(Method::GET, &["settings", "aw-notify.enabled"], None) {
+                Ok(ack) => ack,
+                Err(NativeError::Http(StatusCode::NOT_FOUND)) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+        ack.envelope.verify()?;
+        if ack.key != "aw-notify.enabled" {
+            return Err(NativeError::InvalidAck);
+        }
+        Ok(ack.value)
+    }
+
+    pub fn query(&self, query: &Query) -> Result<Vec<Value>, NativeError> {
+        self.require_profile()?;
+        let body = serde_json::to_vec(query).map_err(|_| NativeError::InvalidRequest)?;
+        if body.len() > 16 * 1024 || query.timeperiods.len() > 8 {
+            return Err(NativeError::InvalidRequest);
+        }
+        let ack: QueryAck = self.request(Method::POST, &["query"], Some(&body))?;
+        ack.envelope.verify()?;
+        if ack.results.len() != query.timeperiods.len() {
+            return Err(NativeError::InvalidAck);
+        }
+        Ok(ack.results)
+    }
+
+    pub fn get_bucket(&self, bucket: &str) -> Result<Bucket, NativeError> {
+        self.require_profile()?;
+        if !valid_key(bucket, 512) {
+            return Err(NativeError::InvalidRequest);
+        }
+        let ack: BucketAck = self.request(Method::GET, &["buckets", bucket], None)?;
+        ack.envelope.verify()?;
+        if ack.bucket.id != bucket || ack.bucket.events.is_some() {
+            return Err(NativeError::InvalidAck);
+        }
+        Ok(ack.bucket)
+    }
+
+    pub fn event_count(
+        &self,
+        bucket: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<u64, NativeError> {
+        self.require_profile()?;
+        if !valid_key(bucket, 512) || start > end {
+            return Err(NativeError::InvalidRequest);
+        }
+        let parameters = [("start", start.to_rfc3339()), ("end", end.to_rfc3339())];
+        let ack: CountAck = self.request_bounded(
+            Method::GET,
+            &["buckets", bucket, "events", "count"],
+            None,
+            &parameters,
+            MAX_ACK_BYTES,
+        )?;
+        ack.envelope.verify()?;
+        Ok(ack.count)
+    }
+
+    pub fn event_page(
+        &self,
+        bucket: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> Result<NativeEventPage, NativeError> {
+        self.require_profile()?;
+        if !valid_key(bucket, 512)
+            || start > end
+            || !(1..=100).contains(&limit)
+            || cursor.is_some_and(|value| value.is_empty() || value.len() > 128)
+        {
+            return Err(NativeError::InvalidRequest);
+        }
+        let mut parameters = vec![
+            ("start", start.to_rfc3339()),
+            ("end", end.to_rfc3339()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(value) = cursor {
+            parameters.push(("cursor", value.to_owned()));
+        }
+        let ack: PageAck = self.request_bounded(
+            Method::GET,
+            &["buckets", bucket, "events"],
+            None,
+            &parameters,
+            MAX_EVENT_PAGE_BYTES,
+        )?;
+        ack.envelope.verify()?;
+        if ack.events.len() > limit as usize
+            || ack.next_cursor.as_ref().is_some_and(|value| {
+                value.is_empty()
+                    || value.len() > 128
+                    || Some(value.as_str()) == cursor
+                    || ack.events.is_empty()
+            })
+            || ack.events.iter().any(|event| {
+                event.id.is_none()
+                    || event.duration < chrono::Duration::zero()
+                    || event.timestamp > end
+                    || event
+                        .timestamp
+                        .checked_add_signed(event.duration)
+                        .is_none_or(|event_end| event_end < start)
+            })
+        {
+            return Err(NativeError::InvalidAck);
+        }
+        Ok(NativeEventPage {
+            events: ack.events,
+            next_cursor: ack.next_cursor,
+        })
     }
 
     pub fn verify_durable(&self) -> Result<(), NativeError> {
@@ -394,22 +590,25 @@ impl NativeClient {
     }
 }
 
-fn decode_response<T: serde::de::DeserializeOwned>(response: Response) -> Result<T, NativeError> {
+fn decode_response<T: serde::de::DeserializeOwned>(
+    response: Response,
+    max_bytes: usize,
+) -> Result<T, NativeError> {
     if response.status() != StatusCode::OK {
         return Err(NativeError::Http(response.status()));
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_ACK_BYTES as u64)
+        .is_some_and(|len| len > max_bytes as u64)
     {
         return Err(NativeError::InvalidAck);
     }
     let mut bytes = Vec::new();
     response
-        .take((MAX_ACK_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| NativeError::Transport)?;
-    if bytes.len() > MAX_ACK_BYTES {
+    if bytes.len() > max_bytes {
         return Err(NativeError::InvalidAck);
     }
     serde_json::from_slice(&bytes).map_err(|_| NativeError::InvalidAck)
@@ -582,6 +781,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved["receipt"]["request_id"], "batch-1");
+
+        let identity = client.profile_identity().unwrap();
+        let pinned = NativeClient::for_profile(port, &identity).unwrap();
+        assert!(!pinned.notifications_enabled().unwrap());
+        let ack: Value = pinned
+            .request(
+                Method::POST,
+                &["settings", "aw-notify.enabled"],
+                Some(br#"{"request_id":"notify-on","value":true}"#),
+            )
+            .unwrap();
+        assert_eq!(ack["durable"], true);
+        assert!(pinned.notifications_enabled().unwrap());
+        assert_eq!(pinned.get_bucket(bucket).unwrap().id, bucket);
+        let start = event.timestamp - chrono::Duration::seconds(1);
+        let end = event.timestamp + chrono::Duration::seconds(10);
+        let count = pinned.event_count(bucket, start, end).unwrap();
+        assert!(count >= 1);
+        let mut read = 0;
+        let mut cursor = None;
+        loop {
+            let page = pinned
+                .event_page(bucket, start, end, 1, cursor.as_deref())
+                .unwrap();
+            read += page.events.len() as u64;
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+            assert!(read <= count);
+        }
+        assert_eq!(read, count);
+        let query = Query {
+            timeperiods: vec![aw_models::TimeInterval::new(start, end)],
+            query: vec![format!(
+                "events = query_bucket(\"{bucket}\"); RETURN = sum_durations(events);"
+            )],
+        };
+        assert!(pinned.query(&query).unwrap()[0].as_f64().is_some());
 
         #[cfg(feature = "agent")]
         {

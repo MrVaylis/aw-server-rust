@@ -1106,9 +1106,19 @@ impl DatastoreWorker {
                     .ok_or(DatastoreError::NoSuchKey(request_id))
             }
             Command::DurableSettingWrite(key, request_id, fingerprint, value) => {
-                // Только настройки интерфейса. Внутренние маркеры и политика
-                // приватности используют свои проверенные контракты.
-                if key != "settings.webui.appearance" {
+                // Только явно поддерживаемые типизированные настройки.
+                // Внутренние маркеры и privacy policy используют свои контракты.
+                let valid = match key.as_str() {
+                    "settings.webui.appearance" => matches!(
+                        value.as_deref(),
+                        None | Some("\"system\"" | "\"light\"" | "\"dark\"")
+                    ),
+                    "settings.aw-notify.enabled" => {
+                        matches!(value.as_deref(), None | Some("true" | "false"))
+                    }
+                    _ => false,
+                };
+                if !valid {
                     return Err(DatastoreError::InvalidEvent(
                         "invalid native setting".into(),
                     ));
