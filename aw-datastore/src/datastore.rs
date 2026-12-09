@@ -1596,7 +1596,9 @@ impl DatastoreInstance {
 
     pub fn delete_key_value(&self, conn: &Connection, key: &str) -> Result<(), DatastoreError> {
         conn.execute("DELETE FROM key_value WHERE key = ?1", [key])
-            .expect("Error deleting value from database");
+            .map_err(|error| {
+                DatastoreError::InternalError(format!("Failed to delete key-value pair: {error}"))
+            })?;
         Ok(())
     }
 

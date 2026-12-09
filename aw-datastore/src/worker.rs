@@ -251,6 +251,7 @@ pub enum Response {
     KeyValue(String),
     KeyValues(HashMap<String, String>),
     DurableReceipt(DurableReceipt),
+    DurableSettingReceipt(DurableSettingReceipt),
 }
 
 /// Результат одной атомарно зафиксированной v1-операции. Идентификаторы
@@ -260,6 +261,14 @@ pub struct DurableReceipt {
     pub request_id: String,
     pub accepted: usize,
     pub event_ids: Vec<String>,
+}
+
+/// Подтверждение изменения настройки. Значение не дублируется в ledger.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DurableSettingReceipt {
+    pub request_id: String,
+    pub key: String,
+    pub exists: bool,
 }
 
 #[derive(Debug)]
@@ -289,6 +298,8 @@ pub enum Command {
     InitializeDurable(),
     DurableWrite(String, String, String, DurableMutation),
     GetDurableReceipt(String, String),
+    DurableSettingWrite(String, String, String, Option<String>),
+    GetDurableSettingReceipt(String, String),
     GetEvent(String, i64),
     GetEvents(
         String,
@@ -1051,6 +1062,13 @@ impl DatastoreWorker {
                     fingerprint TEXT NOT NULL,
                     receipt TEXT NOT NULL,
                     PRIMARY KEY (bucketrow, request_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS aw_v1_setting_receipts (
+                    key TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    receipt TEXT NOT NULL,
+                    PRIMARY KEY (key, request_id)
                 ) WITHOUT ROWID",
                 )
                 .map_err(durable_sql_error)?;
@@ -1085,6 +1103,48 @@ impl DatastoreWorker {
                     .ok_or_else(|| DatastoreError::NoSuchBucket(bucket.clone()))?;
                 read_durable_receipt(tx, row, &request_id)?
                     .map(|(_, receipt)| Response::DurableReceipt(receipt))
+                    .ok_or(DatastoreError::NoSuchKey(request_id))
+            }
+            Command::DurableSettingWrite(key, request_id, fingerprint, value) => {
+                // Только настройки интерфейса. Внутренние маркеры и политика
+                // приватности используют свои проверенные контракты.
+                if key != "settings.webui.appearance" {
+                    return Err(DatastoreError::InvalidEvent(
+                        "invalid native setting".into(),
+                    ));
+                }
+                self.commit = true;
+                tx.execute_batch("SAVEPOINT aw_v1_setting_write")
+                    .map_err(durable_sql_error)?;
+                let result = Self::durable_setting_write(
+                    ds,
+                    tx,
+                    &key,
+                    &request_id,
+                    &fingerprint,
+                    value.as_deref(),
+                );
+                if result.is_err() {
+                    if tx
+                        .execute_batch(
+                            "ROLLBACK TO aw_v1_setting_write; RELEASE aw_v1_setting_write",
+                        )
+                        .is_err()
+                    {
+                        self.rollback = true;
+                        return Err(DatastoreError::InternalError(
+                            "Durable setting rollback failed".into(),
+                        ));
+                    }
+                } else if let Err(error) = tx.execute_batch("RELEASE aw_v1_setting_write") {
+                    self.rollback = true;
+                    return Err(durable_sql_error(error));
+                }
+                result.map(Response::DurableSettingReceipt)
+            }
+            Command::GetDurableSettingReceipt(key, request_id) => {
+                read_setting_receipt(tx, &key, &request_id)?
+                    .map(|(_, receipt)| Response::DurableSettingReceipt(receipt))
                     .ok_or(DatastoreError::NoSuchKey(request_id))
             }
             Command::ReloadBuckets() => match ds.reload_buckets(tx) {
@@ -1336,6 +1396,35 @@ impl DatastoreWorker {
         }
     }
 
+    fn durable_setting_write(
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+        key: &str,
+        request_id: &str,
+        fingerprint: &str,
+        value: Option<&str>,
+    ) -> Result<DurableSettingReceipt, DatastoreError> {
+        if let Some((previous, receipt)) = read_setting_receipt(tx, key, request_id)? {
+            if previous != fingerprint {
+                return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+            }
+            return Ok(receipt);
+        }
+        match value {
+            Some(value) => ds.insert_key_value(tx, key, value)?,
+            None => ds.delete_key_value(tx, key)?,
+        }
+        let receipt = DurableSettingReceipt {
+            request_id: request_id.into(),
+            key: key.into(),
+            exists: value.is_some(),
+        };
+        let encoded = serde_json::to_string(&receipt)
+            .map_err(|_| DatastoreError::InternalError("Invalid setting receipt".into()))?;
+        tx.execute("INSERT INTO aw_v1_setting_receipts (key, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![key, request_id, fingerprint, encoded]).map_err(durable_sql_error)?;
+        Ok(receipt)
+    }
+
     fn durable_write(
         &mut self,
         ds: &mut DatastoreInstance,
@@ -1422,6 +1511,24 @@ fn read_durable_receipt(
     row.map(|(fingerprint, receipt)| {
         let receipt = serde_json::from_str(&receipt)
             .map_err(|_| DatastoreError::InternalError("Invalid durable receipt".into()))?;
+        Ok((fingerprint, receipt))
+    })
+    .transpose()
+}
+
+fn read_setting_receipt(
+    conn: &Connection,
+    key: &str,
+    request_id: &str,
+) -> Result<Option<(String, DurableSettingReceipt)>, DatastoreError> {
+    let row: Option<(String, String)> = conn.query_row(
+        "SELECT fingerprint, receipt FROM aw_v1_setting_receipts WHERE key = ?1 AND request_id = ?2",
+        rusqlite::params![key, request_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(durable_sql_error)?;
+    row.map(|(fingerprint, receipt)| {
+        let receipt = serde_json::from_str(&receipt)
+            .map_err(|_| DatastoreError::InternalError("Invalid setting receipt".into()))?;
         Ok((fingerprint, receipt))
     })
     .transpose()
@@ -1838,6 +1945,42 @@ impl Datastore {
             Response::DurableReceipt(receipt) => Ok(receipt),
             _ => Err(DatastoreError::InternalError(
                 "Invalid durable receipt response".into(),
+            )),
+        }
+    }
+
+    pub fn durable_setting_write(
+        &self,
+        key: &str,
+        request_id: &str,
+        fingerprint: &str,
+        value: Option<String>,
+    ) -> Result<DurableSettingReceipt, DatastoreError> {
+        match self.request(Command::DurableSettingWrite(
+            key.into(),
+            request_id.into(),
+            fingerprint.into(),
+            value,
+        ))? {
+            Response::DurableSettingReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid durable setting response".into(),
+            )),
+        }
+    }
+
+    pub fn get_durable_setting_receipt(
+        &self,
+        key: &str,
+        request_id: &str,
+    ) -> Result<DurableSettingReceipt, DatastoreError> {
+        match self.request(Command::GetDurableSettingReceipt(
+            key.into(),
+            request_id.into(),
+        ))? {
+            Response::DurableSettingReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid durable setting receipt response".into(),
             )),
         }
     }
