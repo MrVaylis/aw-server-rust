@@ -59,12 +59,11 @@ impl fmt::Display for QueryError {
     }
 }
 
-/// Whether `code` assigns to `TIMEINTERVAL` anywhere, including inside `if`
-/// blocks. `query_bucket` reads its range from that variable, so a program that
-/// reassigns it can read events outside the requested timeperiod, and a cached
-/// result for the requested period would miss writes to the range it actually
-/// read (ActivityWatch/aw-server-rust#882 item 7). Code that doesn't parse
-/// returns `false`; running it fails anyway.
+/// Проверяет присваивания `TIMEINTERVAL`, `STARTTIME` или `ENDTIME`, включая
+/// вложенные ветви. `query_bucket` и `query_bucket_eventcount` могут читать за
+/// пределами запрошенного периода, поэтому кэш и reader должны учитывать
+/// произвольный диапазон (ActivityWatch/aw-server-rust#882 item 7).
+/// Для синтаксически некорректного кода возвращает `false`.
 pub fn assigns_timeinterval(code: &str) -> bool {
     use ast::Expr_;
     let program = match parser::parse(lexer::Lexer::new(code)) {
@@ -87,7 +86,7 @@ pub fn assigns_timeinterval(code: &str) -> bool {
                 stack.push(*b);
             }
             Expr_::Assign(var, e) => {
-                assigns |= var == "TIMEINTERVAL";
+                assigns |= matches!(var.as_str(), "TIMEINTERVAL" | "STARTTIME" | "ENDTIME");
                 stack.push(*e);
             }
             Expr_::Function(_, e) | Expr_::Return(e) => stack.push(*e),

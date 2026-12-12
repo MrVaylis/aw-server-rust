@@ -9,6 +9,8 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::native::{valid_profile_id, NativeClient, NativeError, NativeReceipt, PreparedWrite};
+#[cfg(windows)]
+use crate::single_instance::windows_privacy;
 
 const APPLICATION_ID: i32 = 0x41575131;
 const SCHEMA_VERSION: i32 = 1;
@@ -30,6 +32,8 @@ pub enum QueueError {
     Full,
     #[error("Request identity conflicts with an existing pending batch")]
     Conflict,
+    #[error("Pending batch is incompatible with the selected collection policy; it was retained")]
+    PolicyBlocked,
     #[error("Queue filesystem operation failed")]
     Io(#[from] io::Error),
     #[error("Queue database operation failed")]
@@ -47,6 +51,11 @@ pub struct QueueStatus {
 pub struct AgentQueue {
     connection: Connection,
     profile_id: String,
+    // Удерживаем проверенные объекты без FILE_SHARE_DELETE до закрытия SQLite.
+    #[cfg(windows)]
+    _database: File,
+    #[cfg(windows)]
+    _directory: File,
 }
 
 fn database_path(directory: &Path) -> Result<PathBuf, QueueError> {
@@ -62,9 +71,9 @@ fn configure(connection: &Connection) -> Result<(), QueueError> {
     Ok(())
 }
 
-fn validate_header(path: &Path) -> Result<(), QueueError> {
+fn validate_header(mut file: &File) -> Result<(), QueueError> {
     let mut header = [0_u8; 100];
-    File::open(path)?.read_exact(&mut header)?;
+    file.read_exact(&mut header)?;
     // Проверяем неизменяемые поля до открытия writer. Read-only SQLite
     // не сможет восстановить hot rollback journal после аварии процесса.
     if &header[..16] != b"SQLite format 3\0"
@@ -121,6 +130,8 @@ impl AgentQueue {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error.into()),
         }
+        #[cfg(windows)]
+        let directory_guard = windows_privacy::directory(directory)?;
         let path = database_path(directory)?;
         if fs::read_dir(directory)?.next().is_some() {
             return Err(QueueError::ExistingDirectory);
@@ -132,6 +143,9 @@ impl AgentQueue {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(windows)]
+        let database = windows_privacy::open_file(&path, &mut options)?;
+        #[cfg(not(windows))]
         drop(options.open(&path)?);
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         configure(&connection)?;
@@ -155,10 +169,16 @@ impl AgentQueue {
         Ok(Self {
             connection,
             profile_id: profile_id.to_owned(),
+            #[cfg(windows)]
+            _database: database,
+            #[cfg(windows)]
+            _directory: directory_guard,
         })
     }
 
     pub fn open(directory: &Path) -> Result<Self, QueueError> {
+        #[cfg(windows)]
+        let directory_guard = windows_privacy::directory(directory)?;
         let path = database_path(directory)?;
         if !fs::symlink_metadata(&path)?.file_type().is_file() {
             return Err(QueueError::InvalidQueue);
@@ -178,8 +198,17 @@ impl AgentQueue {
             {
                 return Err(QueueError::InvalidQueue);
             }
+            #[cfg(windows)]
+            if entry.file_name() != FILE_NAME {
+                windows_privacy::check_sidecar(&entry.path())?;
+            }
         }
-        validate_header(&path)?;
+        #[cfg(windows)]
+        let database = windows_privacy::open_file(&path, OpenOptions::new().read(true))?;
+        #[cfg(windows)]
+        validate_header(&database)?;
+        #[cfg(not(windows))]
+        validate_header(&File::open(&path)?)?;
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.busy_timeout(Duration::from_secs(1))?;
         let profile_id = read_identity(&connection)?;
@@ -187,6 +216,10 @@ impl AgentQueue {
         Ok(Self {
             connection,
             profile_id,
+            #[cfg(windows)]
+            _database: database,
+            #[cfg(windows)]
+            _directory: directory_guard,
         })
     }
 
@@ -238,6 +271,27 @@ impl AgentQueue {
         &mut self,
         client: &NativeClient,
     ) -> Result<Option<NativeReceipt>, QueueError> {
+        self.flush_one_if(client, |_, _| true)
+    }
+
+    /// Проверка политики выполняется под той же транзакцией перед отправкой.
+    /// Несовместимый head сохраняется, порядок FIFO не меняется.
+    pub(crate) fn flush_one_if(
+        &mut self,
+        client: &NativeClient,
+        permitted: impl FnOnce(&str, &[u8]) -> bool,
+    ) -> Result<Option<NativeReceipt>, QueueError> {
+        self.flush_selected(client, None, permitted)
+    }
+
+    /// Очереди выключенных модулей остаются на диске. Среди разрешённых
+    /// модулей сохраняем FIFO и повторно проверяем политику перед отправкой.
+    pub(crate) fn flush_selected(
+        &mut self,
+        client: &NativeClient,
+        enabled: Option<&[&str]>,
+        permitted: impl FnOnce(&str, &[u8]) -> bool,
+    ) -> Result<Option<NativeReceipt>, QueueError> {
         if client.expected_profile() != Some(self.profile_id.as_str()) {
             return Err(QueueError::ProfileMismatch);
         }
@@ -246,8 +300,14 @@ impl AgentQueue {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let entry: Option<(i64, String, String, Vec<u8>)> = tx
             .query_row(
-                "SELECT sequence, bucket, request_id, body FROM pending ORDER BY sequence LIMIT 1",
-                [],
+                "SELECT sequence, bucket, request_id, body FROM pending
+                 WHERE ?1 OR bucket IN (?2, ?3, ?4) ORDER BY sequence LIMIT 1",
+                rusqlite::params![
+                    enabled.is_none(),
+                    enabled.and_then(|items| items.first().copied()),
+                    enabled.and_then(|items| items.get(1).copied()),
+                    enabled.and_then(|items| items.get(2).copied())
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
@@ -257,6 +317,9 @@ impl AgentQueue {
         let write = PreparedWrite::restore_events(&bucket, &body)?;
         if write.request_id() != request_id {
             return Err(QueueError::InvalidQueue);
+        }
+        if !permitted(&bucket, &body) {
+            return Err(QueueError::PolicyBlocked);
         }
         let receipt = client.send(&write)?;
         if tx.execute("DELETE FROM pending WHERE sequence = ?1", [sequence])? != 1 {
@@ -273,6 +336,39 @@ mod tests {
     use aw_models::Event;
 
     const PROFILE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn disabled_collector_does_not_block_an_independent_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut queue = AgentQueue::initialize(directory.path(), PROFILE).unwrap();
+        for bucket in ["window", "afk"] {
+            let batch = PreparedWrite::events(bucket, "stable", &[Event::default()]).unwrap();
+            queue.enqueue(&batch).unwrap();
+        }
+        let client = NativeClient::for_profile(1, PROFILE).unwrap();
+        let mut seen = String::new();
+        let result = queue.flush_selected(&client, Some(&["afk"]), |bucket, _| {
+            seen = bucket.to_owned();
+            false
+        });
+        assert!(matches!(result, Err(QueueError::PolicyBlocked)));
+        assert_eq!(seen, "afk");
+        assert_eq!(queue.status().unwrap().pending_batches, 2);
+    }
+
+    #[test]
+    fn policy_block_preserves_pending_head() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut queue = AgentQueue::initialize(directory.path(), PROFILE).unwrap();
+        let batch = PreparedWrite::events("local.test", "stable", &[Event::default()]).unwrap();
+        assert!(queue.enqueue(&batch).unwrap());
+        let client = NativeClient::for_profile(1, PROFILE).unwrap();
+        assert!(matches!(
+            queue.flush_one_if(&client, |_, _| false),
+            Err(QueueError::PolicyBlocked)
+        ));
+        assert_eq!(queue.status().unwrap().pending_batches, 1);
+    }
 
     #[test]
     fn queue_persists_identity_and_rejects_conflicting_replay() {

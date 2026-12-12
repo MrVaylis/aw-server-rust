@@ -96,6 +96,451 @@ mod query_tests {
     }
 
     #[test]
+    fn test_p05_explorer_function_matrix() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(
+            "2025-01-01T00:00:00.000Z/2025-01-01T23:59:59.999999999Z",
+        )
+        .unwrap();
+        // Один запрос проверяет вызов через интерпретатор и форму ответа для Explorer.
+        let code = r#"
+            bucket = find_bucket("testid", "testhost");
+            events = query_bucket(bucket);
+            print(nop());
+            RETURN = {
+                "found": contains(query_bucket_names(), bucket),
+                "count": query_bucket_eventcount(bucket),
+                "seconds": sum_durations(events),
+                "events": concat(
+                    categorize(events, []),
+                    chunk_events_by_key(events, "app"),
+                    exclude_keyvals(events, "app", ["editor"]),
+                    filter_keyvals(events, "app", ["editor"]),
+                    filter_keyvals_regex(events, "app", "editor"),
+                    filter_period_intersect(events, events),
+                    flood(events),
+                    limit_events(events, 1),
+                    merge_events_by_keys(events, ["app"]),
+                    merge_subwatcher_fields(events, events, ["app"]),
+                    period_union(events, events),
+                    simplify_window_titles(events, "title"),
+                    sort_by_duration(events),
+                    sort_by_timestamp(events),
+                    split_url_events(events),
+                    tag(events, []),
+                    union_no_overlap(events, events)
+                )
+            };
+        "#;
+        let result = aw_query::query(code, &interval, &ds).unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"found": true, "count": 0.0, "seconds": 0.0, "events": []})
+        );
+    }
+
+    #[test]
+    fn test_p05_explorer_last_nanosecond_excludes_next_midnight() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(
+            "2025-01-01T00:00:00.000Z/2025-01-01T23:59:59.999999999Z",
+        )
+        .unwrap();
+        let last = *interval.end();
+        let midnight = last + Duration::nanoseconds(1);
+        ds.insert_events(
+            BUCKET_ID,
+            &[
+                Event::new(last, Duration::zero(), json_map! {}),
+                Event::new(midnight, Duration::zero(), json_map! {}),
+            ],
+        )
+        .unwrap();
+        let result = aw_query::query(
+            r#"RETURN = [query_bucket_eventcount("testid"), query_bucket("testid")];"#,
+            &interval,
+            &ds,
+        )
+        .unwrap();
+        let DataType::List(values) = result else {
+            panic!("Expected count and events");
+        };
+        assert_eq!(values[0], DataType::Number(1.0));
+        let events: Vec<Event> = (&values[1]).try_into().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].timestamp, last);
+    }
+
+    #[test]
+    fn test_p05_nop() {
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        assert_eq!(
+            aw_query::query("RETURN = nop();", &interval, &ds).unwrap(),
+            DataType::Number(1.0)
+        );
+        assert_err_type!(
+            aw_query::query("RETURN = nop(1);", &interval, &ds),
+            QueryError::InvalidFunctionParameters(_)
+        );
+    }
+
+    #[test]
+    fn test_p05_eventcount_inclusive_overlap_and_fresh_reads() {
+        let ds = setup_datastore_with_bucket();
+        let interval =
+            TimeInterval::new_from_string("2026-01-01T10:00:00Z/2026-01-01T10:01:00Z").unwrap();
+        let code = r#"RETURN = query_bucket_eventcount("testid");"#;
+        let count = || aw_query::query(code, &interval, &ds).unwrap();
+        let event = |timestamp: &str, seconds| {
+            Event::new(
+                chrono::DateTime::parse_from_rfc3339(timestamp)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+                Duration::seconds(seconds),
+                json_map! {},
+            )
+        };
+        assert_eq!(count(), DataType::Number(0.0));
+        ds.insert_events(
+            BUCKET_ID,
+            &[
+                event("2026-01-01T09:59:40Z", 5),
+                event("2026-01-01T09:59:50Z", 10),
+                event("2026-01-01T09:59:55Z", 10),
+                event("2026-01-01T10:00:15Z", 10),
+                event("2026-01-01T10:01:00Z", 0),
+                event("2026-01-01T10:01:01Z", 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(count(), DataType::Number(4.0));
+        ds.insert_events(BUCKET_ID, &[event("2026-01-01T10:00:30Z", 0)])
+            .unwrap();
+        assert_eq!(count(), DataType::Number(5.0));
+
+        let reassigned = r#"TIMEINTERVAL = "2026-01-01T09:59:40Z/2026-01-01T09:59:45Z";
+            RETURN = query_bucket_eventcount("testid");"#;
+        assert!(!aw_query::assigns_timeinterval(code));
+        assert!(aw_query::assigns_timeinterval(reassigned));
+        assert_eq!(
+            aw_query::query(reassigned, &interval, &ds).unwrap(),
+            DataType::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn test_p05_bucket_reads_share_legacy_bounds_and_native_precedence() {
+        let ds = setup_datastore_with_bucket();
+        let interval =
+            TimeInterval::new_from_string("2026-01-01T10:00:00Z/2026-01-01T10:02:00Z").unwrap();
+        let events: Vec<Event> = ["09:59:30", "10:00:30", "10:01:30", "10:03:00"]
+            .into_iter()
+            .map(|time| {
+                Event::new(
+                    chrono::DateTime::parse_from_rfc3339(&format!("2026-01-01T{time}Z"))
+                        .unwrap()
+                        .with_timezone(&chrono::Utc),
+                    Duration::seconds(0),
+                    json_map! {},
+                )
+            })
+            .collect();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+
+        let bounds = aw_query::query("RETURN = [STARTTIME, ENDTIME];", &interval, &ds).unwrap();
+        assert_eq!(
+            bounds,
+            DataType::List(vec![
+                DataType::String(interval.start().to_rfc3339()),
+                DataType::String(interval.end().to_rfc3339()),
+            ])
+        );
+
+        let cases: &[(&str, &[&str])] = &[
+            ("", &["10:00:30", "10:01:30"]),
+            (
+                r#"STARTTIME = "2026-01-01T09:59:00Z";"#,
+                &["09:59:30", "10:00:30", "10:01:30"],
+            ),
+            (
+                r#"ENDTIME = "2026-01-01T12:03:00+02:00";"#,
+                &["10:00:30", "10:01:30", "10:03:00"],
+            ),
+            (
+                r#"STARTTIME = "2026-01-01T10:03:00Z"; ENDTIME = STARTTIME;"#,
+                &["10:03:00"],
+            ),
+            (
+                r#"if False { STARTTIME = "2026-01-01T09:59:00Z"; }"#,
+                &["10:00:30", "10:01:30"],
+            ),
+            (
+                r#"if True { if True { ENDTIME = "2026-01-01T10:03:00Z"; } }"#,
+                &["10:00:30", "10:01:30", "10:03:00"],
+            ),
+            (
+                r#"STARTTIME = "2026-01-01T09:59:00Z"; TIMEINTERVAL = "2026-01-01T10:01:00Z/2026-01-01T10:02:00Z";"#,
+                &["10:01:30"],
+            ),
+            (
+                r#"TIMEINTERVAL = "2026-01-01T10:01:00Z/2026-01-01T10:02:00Z"; STARTTIME = "2026-01-01T09:59:00Z";"#,
+                &["09:59:30", "10:00:30", "10:01:30"],
+            ),
+            (
+                r#"TIMEINTERVAL = 1; STARTTIME = "2026-01-01T09:59:00Z"; ENDTIME = "2026-01-01T10:00:00Z";"#,
+                &["09:59:30"],
+            ),
+        ];
+        for &(assignments, expected) in cases {
+            let code = format!(
+                r#"{assignments} count = query_bucket_eventcount; RETURN = [count("testid"), query_bucket("testid")];"#
+            );
+            let result = aw_query::query(&code, &interval, &ds).unwrap();
+            let DataType::List(values) = result else {
+                panic!("Expected a list: {code}");
+            };
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[0], DataType::Number(expected.len() as f64), "{code}");
+            let DataType::List(events) = &values[1] else {
+                panic!("Expected an event list: {code}");
+            };
+            let mut actual: Vec<_> = events
+                .iter()
+                .map(|value| match value {
+                    DataType::Event(event) => event.timestamp.format("%H:%M:%S").to_string(),
+                    other => panic!("Expected an event, got {other:?}"),
+                })
+                .collect();
+            actual.sort_unstable();
+            let timestamps: Vec<_> = actual.iter().map(String::as_str).collect();
+            assert_eq!(timestamps.as_slice(), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_p05_bucket_reads_reject_invalid_and_inverted_ranges() {
+        let ds = setup_datastore_with_bucket();
+        let interval =
+            TimeInterval::new_from_string("2026-01-01T10:00:00Z/2026-01-01T10:02:00Z").unwrap();
+        for assignments in [
+            r#"STARTTIME = 1;"#,
+            r#"ENDTIME = "bad";"#,
+            r#"STARTTIME = "2026-01-01T10:03:00Z";"#,
+            r#"ENDTIME = "2026-01-01T09:59:00Z";"#,
+            r#"TIMEINTERVAL = "2026-01-01T10:02:00Z/2026-01-01T10:00:00Z";"#,
+            r#"TIMEINTERVAL = "bad";"#,
+            r#"TIMEINTERVAL = "2026-01-01T10:00:00Z/2026-01-01T10:02:00Z/extra";"#,
+            r#"TIMEINTERVAL = 1; STARTTIME = "2026-01-01T10:00:00Z";"#,
+        ] {
+            for function in ["query_bucket", "query_bucket_eventcount"] {
+                let code = format!(r#"{assignments} RETURN = {function}("testid");"#);
+                assert_err_type!(
+                    aw_query::query(&code, &interval, &ds),
+                    QueryError::TimeIntervalError(_)
+                );
+            }
+        }
+        let inverted =
+            TimeInterval::new_from_string("2026-01-01T10:02:00Z/2026-01-01T10:00:00Z").unwrap();
+        for function in ["query_bucket", "query_bucket_eventcount"] {
+            let code = format!(r#"RETURN = {function}("testid");"#);
+            assert_err_type!(
+                aw_query::query(&code, &inverted, &ds),
+                QueryError::TimeIntervalError(_)
+            );
+        }
+        assert_eq!(
+            aw_query::query("TIMEINTERVAL = 1; RETURN = 1;", &interval, &ds).unwrap(),
+            DataType::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn test_p05_eventcount_scalar_result_and_range_analysis() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        let plain = r#"RETURN = query_bucket_eventcount("testid");"#;
+        assert!(!aw_query::assigns_timeinterval(plain));
+        let value = aw_query::query(plain, &interval, &ds).unwrap();
+        assert_eq!(serde_json::to_value(value).unwrap().as_f64(), Some(0.0));
+        for query in [
+            r#"STARTTIME = "2026-01-01T00:00:00Z"; RETURN = query_bucket_eventcount("testid");"#,
+            r#"if True { if False { ENDTIME = "2026-01-02T00:00:00Z"; } } RETURN = 0;"#,
+            r#"if False { RETURN = 1; } else { ENDTIME = "2026-01-02T00:00:00Z"; } RETURN = 0;"#,
+        ] {
+            assert!(aw_query::assigns_timeinterval(query), "{query}");
+        }
+        for query in [
+            "RETURN = [STARTTIME, ENDTIME];",
+            r#"RETURN = "STARTTIME = ENDTIME";"#,
+            "# STARTTIME = 1;\nRETURN = 0;",
+            "STARTTIME_OTHER = 1; endtime = 2; RETURN = 0;",
+        ] {
+            assert!(!aw_query::assigns_timeinterval(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn test_p05_eventcount_errors_and_deadline() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        for code in [
+            "RETURN = query_bucket_eventcount();",
+            "RETURN = query_bucket_eventcount(1);",
+            r#"RETURN = query_bucket_eventcount("testid", "extra");"#,
+        ] {
+            assert_err_type!(
+                aw_query::query(code, &interval, &ds),
+                QueryError::InvalidFunctionParameters(_)
+            );
+        }
+        assert_err_type!(
+            aw_query::query(
+                r#"RETURN = query_bucket_eventcount("missing");"#,
+                &interval,
+                &ds
+            ),
+            QueryError::BucketNotFound(_)
+        );
+        assert_err_type!(
+            aw_query::query(
+                r#"TIMEINTERVAL = 1; RETURN = query_bucket_eventcount("testid");"#,
+                &interval,
+                &ds
+            ),
+            QueryError::TimeIntervalError(_)
+        );
+        assert_err_type!(
+            aw_query::query_with_deadline(
+                r#"RETURN = query_bucket_eventcount("testid");"#,
+                &interval,
+                &ds,
+                Some(std::time::Instant::now()),
+            ),
+            QueryError::TimeBudgetExceeded(_)
+        );
+    }
+
+    #[test]
+    fn test_p05_simplify_window_titles_python_semantics() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        let examples = [
+            ("(2) YouTube", "YouTube", false),
+            ("(99) Facebook", "Facebook", false),
+            ("Cemu - FPS: 133.7 - BotW", "Cemu - FPS: ... - BotW", true),
+            (
+                "● report.md - Visual Studio Code",
+                "report.md - Visual Studio Code",
+                true,
+            ),
+            ("*test.md - gedit", "test.md - gedit", true),
+            (
+                "(3)\u{001c}●\u{2003}FPS: 1.0 FPS:\t2",
+                "FPS: ... FPS: ...",
+                true,
+            ),
+            ("(2) ● FPS: 9.0", "● FPS: 9.0", false),
+            ("(1) (2) title", "(2) title", true),
+            ("FPS:10", "FPS:10", true),
+        ];
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for (index, (title, expected, has_app)) in examples.iter().enumerate() {
+            let mut data = json_map! {
+                "title": title,
+                "label": "(14) *FPS: 9",
+                "expected": expected,
+                "other": json!({"nested": [1, 2]})
+            };
+            if *has_app {
+                // Достаточно наличия app, даже если его значение null.
+                data.insert("app".to_string(), serde_json::Value::Null);
+            }
+            ds.insert_events(
+                BUCKET_ID,
+                &[Event::new(
+                    start + Duration::seconds(index as i64),
+                    Duration::seconds(1),
+                    data,
+                )],
+            )
+            .unwrap();
+        }
+
+        let code = r#"events = query_bucket("testid");
+            simplified = simplify_window_titles(events, "title");
+            labels = simplify_window_titles(events, "label");
+            RETURN = [events, simplified, labels];"#;
+        let result = aw_query::query(code, &interval, &ds).unwrap();
+        let DataType::List(lists) = result else {
+            panic!("Expected a list of event lists");
+        };
+        assert_eq!(lists.len(), 3);
+        let original: Vec<Event> = Vec::try_from(&lists[0]).unwrap();
+        let simplified: Vec<Event> = Vec::try_from(&lists[1]).unwrap();
+        let labels: Vec<Event> = Vec::try_from(&lists[2]).unwrap();
+        let stored: Vec<Event> =
+            aw_query::query(r#"RETURN = query_bucket("testid");"#, &interval, &ds)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(original.len(), examples.len());
+        assert_eq!(simplified.len(), original.len());
+        assert_eq!(labels.len(), original.len());
+        assert_eq!(original, stored);
+        for (index, event) in original.iter().enumerate() {
+            let mut expected = event.clone();
+            expected
+                .data
+                .insert("title".to_string(), event.data["expected"].clone());
+            assert_eq!(simplified[index], expected);
+            assert_eq!(simplified[index].id, event.id);
+            expected = event.clone();
+            expected.data.insert("label".to_string(), json!("*FPS: 9"));
+            assert_eq!(labels[index], expected);
+            assert_eq!(labels[index].id, event.id);
+        }
+    }
+
+    #[test]
+    fn test_p05_simplify_window_titles_errors_and_empty_list() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        assert_eq!(
+            aw_query::query(
+                r#"RETURN = simplify_window_titles([], "title");"#,
+                &interval,
+                &ds
+            )
+            .unwrap(),
+            DataType::List(vec![])
+        );
+        let event: Event = serde_json::from_value(json!({
+            "timestamp": "2026-01-01T10:00:00Z", "duration": 1,
+            "data": {"title": 12}
+        }))
+        .unwrap();
+        ds.insert_events(BUCKET_ID, &[event]).unwrap();
+        for code in [
+            "RETURN = simplify_window_titles();",
+            "RETURN = simplify_window_titles([], 1);",
+            r#"RETURN = simplify_window_titles(1, "title");"#,
+            r#"RETURN = simplify_window_titles([1], "title");"#,
+            r#"RETURN = simplify_window_titles([], "title", "extra");"#,
+            r#"RETURN = simplify_window_titles(query_bucket("testid"), "title");"#,
+            r#"RETURN = simplify_window_titles(query_bucket("testid"), "missing");"#,
+        ] {
+            assert_err_type!(
+                aw_query::query(code, &interval, &ds),
+                QueryError::InvalidFunctionParameters(_)
+            );
+        }
+    }
+
+    #[test]
     fn test_android_schemeless_domain_aggregation() {
         let ds = setup_datastore_with_bucket();
         for (index, url) in [

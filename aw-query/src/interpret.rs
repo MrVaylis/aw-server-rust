@@ -14,9 +14,31 @@ pub type VarEnv = HashMap<String, DataType>;
 
 fn init_env(ti: &TimeInterval) -> VarEnv {
     let mut env = HashMap::new();
-    env.insert("TIMEINTERVAL".to_string(), DataType::String(ti.to_string()));
+    set_timeinterval(&mut env, DataType::String(ti.to_string()));
     functions::fill_env(&mut env);
     env
+}
+
+// Присваивание TIMEINTERVAL задаёт обе эффективные границы для query_bucket
+// и query_bucket_eventcount. Для каждой границы действует последнее выполненное
+// присваивание, в том числе через STARTTIME/ENDTIME. Само значение переменной
+// TIMEINTERVAL остаётся последним явно присвоенным значением.
+fn set_timeinterval(env: &mut VarEnv, value: DataType) {
+    let (start, end) = match &value {
+        DataType::String(interval) => match interval.split_once('/') {
+            Some((start, end)) if !end.contains('/') => (
+                DataType::String(start.to_owned()),
+                DataType::String(end.to_owned()),
+            ),
+            _ => (DataType::None(), DataType::None()),
+        },
+        _ => (DataType::None(), DataType::None()),
+    };
+    // Проверка диапазона остаётся в функции чтения. Некорректное присваивание
+    // не должно оставлять старые границы, по которым чтение могло бы вернуть результат.
+    env.insert("STARTTIME".to_owned(), start);
+    env.insert("ENDTIME".to_owned(), end);
+    env.insert("TIMEINTERVAL".to_owned(), value);
 }
 
 pub fn interpret_prog(
@@ -206,7 +228,11 @@ fn interpret_expr(
         }
         Assign(var, b) => {
             let val = interpret_expr(env, ds, *b, deadline)?;
-            env.insert(var, val);
+            if var == "TIMEINTERVAL" {
+                set_timeinterval(env, val);
+            } else {
+                env.insert(var, val);
+            }
             Ok(DataType::None())
         }
         // This clone is the one necessary copy per variable reference: the env

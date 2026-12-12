@@ -410,6 +410,11 @@ fn validate_event_ids(
                     "Failed to look up owner of event {id}: {err}"
                 ))
             })?;
+        if owner.is_none() && id > crate::worker::MAX_IMPORT_EVENT_ID {
+            return Err(DatastoreError::InvalidEvent(
+                "Explicit event ID would exhaust the automatic ID range".into(),
+            ));
+        }
         if owner.is_some() && owner != bucketrow {
             return Err(DatastoreError::InvalidEvent(format!(
                 "Event id {id} belongs to a different bucket than '{bucket_id}'"
@@ -713,41 +718,7 @@ impl DatastoreInstance {
                 )))
             }
         };
-        let buckets = match stmt.query_map(&[] as &[&dyn ToSql], |row| {
-            let opt_start_ns: Option<i64> = row.get(6)?;
-            // Pre-epoch timestamps are valid; see `_datetime_from_nanos`.
-            let opt_start = opt_start_ns.map(_datetime_from_nanos);
-
-            let opt_end_ns: Option<i64> = row.get(7)?;
-            let opt_end = opt_end_ns.map(_datetime_from_nanos);
-
-            // If data column is not set (possible on old installations), use an empty map as default
-            let data_str: String = row.get(8)?;
-            let data_json = match serde_json::from_str(&data_str) {
-                Ok(data) => data,
-                Err(e) => {
-                    return Err(rusqlite::Error::InvalidColumnName(format!(
-                        "Failed to parse data to JSON: {e:?}"
-                    )))
-                }
-            };
-
-            Ok(Bucket {
-                bid: row.get(0)?,
-                id: row.get(1)?,
-                _type: row.get(2)?,
-                client: row.get(3)?,
-                hostname: row.get(4)?,
-                created: row.get(5)?,
-                data: data_json,
-                metadata: BucketMetadata {
-                    start: opt_start,
-                    end: opt_end,
-                },
-                events: None,
-                last_updated: None,
-            })
-        }) {
+        let buckets = match stmt.query_map(&[] as &[&dyn ToSql], Self::parse_bucket_row) {
             Ok(buckets) => buckets,
             Err(err) => {
                 return Err(DatastoreError::InternalError(format!(
@@ -771,6 +742,73 @@ impl DatastoreInstance {
         self.buckets_cache = new_cache;
         self.buckets_signature = signature;
         Ok(())
+    }
+
+    fn parse_bucket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bucket> {
+        let start: Option<i64> = row.get(6)?;
+        let end: Option<i64> = row.get(7)?;
+        let data: String = row.get(8)?;
+        let data = serde_json::from_str(&data).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                8,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok(Bucket {
+            bid: row.get(0)?,
+            id: row.get(1)?,
+            _type: row.get(2)?,
+            client: row.get(3)?,
+            hostname: row.get(4)?,
+            created: row.get(5)?,
+            data,
+            metadata: BucketMetadata {
+                start: start.map(_datetime_from_nanos),
+                end: end.map(_datetime_from_nanos),
+            },
+            events: None,
+            last_updated: None,
+        })
+    }
+
+    /// Strict export metadata and bounds come from the caller's SQLite
+    /// transaction, never from a reader cache keyed by bucket names.
+    fn read_native_export_buckets(
+        conn: &Connection,
+        selected: Option<&str>,
+    ) -> Result<HashMap<String, Bucket>, DatastoreError> {
+        let predicate = if selected.is_some() {
+            "b.name = ?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let sql = format!(
+            "SELECT b.id, b.name, b.type, b.client, b.hostname, b.created,
+                    (SELECT min(e.starttime) FROM events e WHERE e.bucketrow=b.id),
+                    (SELECT max(e.endtime) FROM events e WHERE e.bucketrow=b.id), b.data
+             FROM buckets b WHERE {predicate} ORDER BY b.id LIMIT 129"
+        );
+        let failed =
+            |_| DatastoreError::InternalError("Failed to read export bucket metadata".into());
+        let mut stmt = conn.prepare_cached(&sql).map_err(failed)?;
+        let rows = stmt
+            .query_map([selected], Self::parse_bucket_row)
+            .map_err(failed)?;
+        let mut buckets = HashMap::new();
+        for row in rows {
+            let bucket = row.map_err(failed)?;
+            if buckets.len() >= 128 {
+                return Err(DatastoreError::InvalidEvent("export exceeds limits".into()));
+            }
+            buckets.insert(bucket.id.clone(), bucket);
+        }
+        if let Some(id) = selected {
+            if !buckets.contains_key(id) {
+                return Err(DatastoreError::NoSuchBucket(id.into()));
+            }
+        }
+        Ok(buckets)
     }
 
     /// Imports a legacy (Python aw-server) database, if one is found.
@@ -873,8 +911,11 @@ impl DatastoreInstance {
         ]);
 
         match res {
+            Ok(0) => Err(DatastoreError::InternalError(
+                "Bucket insert skipped".into(),
+            )),
             Ok(_) => {
-                info!("Created bucket {}", bucket.id);
+                info!("Created bucket");
                 // Get and set rowid
                 let rowid: i64 = conn.last_insert_rowid();
                 bucket.bid = Some(rowid);
@@ -910,6 +951,9 @@ impl DatastoreInstance {
         }
         // Delete bucket itself
         match conn.execute("DELETE FROM buckets WHERE id = ?1", [&bucket.bid]) {
+            Ok(0) => Err(DatastoreError::InternalError(
+                "Bucket delete skipped".into(),
+            )),
             Ok(_) => {
                 self.buckets_cache.remove(bucket_id);
                 Ok(())
@@ -932,6 +976,63 @@ impl DatastoreInstance {
             Some(bucket) => Ok(bucket.clone()),
             None => Err(DatastoreError::NoSuchBucket(bucket_id.to_string())),
         }
+    }
+
+    /// Replace mutable metadata while preserving the database row and creation time.
+    pub(crate) fn update_bucket_metadata(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+        client: String,
+        bucket_type: String,
+        data: serde_json::Map<String, Value>,
+    ) -> Result<(), DatastoreError> {
+        let mut bucket = self.get_bucket(bucket_id)?;
+        let encoded = serde_json::to_string(&data)
+            .map_err(|_| DatastoreError::InvalidEvent("invalid bucket metadata".into()))?;
+        let changed = conn
+            .execute(
+                "UPDATE buckets SET client = ?1, type = ?2, data = ?3 WHERE id = ?4",
+                params![client, bucket_type, encoded, bucket.bid],
+            )
+            .map_err(|error| {
+                DatastoreError::InternalError(format!(
+                    "Bucket update failed: {:?}",
+                    error.sqlite_error_code()
+                ))
+            })?;
+        if changed != 1 {
+            return Err(DatastoreError::NoSuchBucket(bucket_id.into()));
+        }
+        bucket.client = client;
+        bucket._type = bucket_type;
+        bucket.data = data;
+        self.buckets_cache.insert(bucket_id.into(), bucket);
+        Ok(())
+    }
+
+    /// Update an existing event in its owning bucket, never creating an ID.
+    pub(crate) fn update_existing_event(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+        event: &Event,
+    ) -> Result<(), DatastoreError> {
+        let mut bucket = self.get_bucket(bucket_id)?;
+        let id = event
+            .id
+            .ok_or_else(|| DatastoreError::InvalidEvent("missing event ID".into()))?;
+        let (start, end) = event_nanos(event)?;
+        let data = serde_json::to_string(&event.data)
+            .map_err(|_| DatastoreError::InvalidEvent("invalid event data".into()))?;
+        let changed = conn.execute(
+            "UPDATE events SET starttime = ?1, endtime = ?2, data = ?3 WHERE bucketrow = ?4 AND id = ?5",
+            params![start, end, data, bucket.bid, id],
+        ).map_err(|error| DatastoreError::InternalError(format!("Event update failed: {:?}", error.sqlite_error_code())))?;
+        if changed != 1 {
+            return Err(DatastoreError::NoSuchEvent(bucket_id.into(), id));
+        }
+        self.refresh_bucket_bounds(conn, &mut bucket)
     }
 
     pub fn get_buckets(&self) -> HashMap<String, Bucket> {
@@ -983,6 +1084,100 @@ impl DatastoreInstance {
         )
     }
 
+    /// A v1 export is a complete, bounded snapshot or an error. No partial
+    /// response is returned if a row is corrupt or the export exceeds limits.
+    pub(crate) fn native_export(
+        &self,
+        conn: &Connection,
+        selected: Option<&str>,
+    ) -> Result<Vec<u8>, DatastoreError> {
+        use crate::export::{BoundedExport, MAX_NATIVE_EXPORT_EVENTS};
+        let overflow = || DatastoreError::InvalidEvent("export exceeds limits".into());
+        let count: u64 = match selected {
+            Some(id) => conn.query_row(
+                "SELECT count(*) FROM (SELECT 1 FROM events WHERE bucketrow = (SELECT id FROM buckets WHERE name=?1) LIMIT ?2)",
+                params![id, MAX_NATIVE_EXPORT_EVENTS + 1],
+                |row| row.get(0),
+            ),
+            None => {
+                let bucket_count: u64 = conn.query_row(
+                    "SELECT count(*) FROM (SELECT 1 FROM buckets LIMIT 129)", [], |row| row.get(0),
+                ).map_err(|_| DatastoreError::InternalError("Failed to count export buckets".into()))?;
+                if bucket_count > 128 {
+                    return Err(overflow());
+                }
+                conn.query_row(
+                    "SELECT count(*) FROM (SELECT 1 FROM events LIMIT ?1)",
+                    [MAX_NATIVE_EXPORT_EVENTS + 1],
+                    |row| row.get(0),
+                )
+            }
+        }
+        .map_err(|error| {
+            DatastoreError::InternalError(format!(
+                "Export count failed: {:?}",
+                error.sqlite_error_code()
+            ))
+        })?;
+        if count > MAX_NATIVE_EXPORT_EVENTS {
+            return Err(overflow());
+        }
+        let buckets = Self::read_native_export_buckets(conn, selected)?;
+        let mut writer = BoundedExport::default();
+        let result = crate::export::write_export_with_policy(
+            conn,
+            self.db_version,
+            &buckets,
+            selected,
+            &mut writer,
+            true,
+        );
+        writer.finish(result)
+    }
+
+    pub(crate) fn native_export_csv(
+        &self,
+        conn: &Connection,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, DatastoreError> {
+        use crate::export::{BoundedExport, MAX_NATIVE_EXPORT_EVENTS};
+        let overflow = || DatastoreError::InvalidEvent("export exceeds limits".into());
+        if limit.is_some_and(|value| value > MAX_NATIVE_EXPORT_EVENTS) {
+            return Err(overflow());
+        }
+        let buckets = Self::read_native_export_buckets(conn, Some(bucket_id))?;
+        let bucket = buckets
+            .get(bucket_id)
+            .ok_or_else(|| DatastoreError::NoSuchBucket(bucket_id.into()))?;
+        if limit.is_none() && !filter_excludes_everything(start, end) {
+            let start_ns = start.map_or(i64::MIN, filter_nanos);
+            let end_ns = end.map_or(i64::MAX, filter_nanos);
+            let count: u64 = conn.query_row(
+                "SELECT count(*) FROM (SELECT 1 FROM events WHERE bucketrow=?1 AND endtime>=?2 AND starttime<=?3 LIMIT ?4)",
+                params![bucket.bid, start_ns, end_ns, MAX_NATIVE_EXPORT_EVENTS + 1], |row| row.get(0),
+            ).map_err(|error| DatastoreError::InternalError(format!("CSV count failed: {:?}", error.sqlite_error_code())))?;
+            if count > MAX_NATIVE_EXPORT_EVENTS {
+                return Err(overflow());
+            }
+        }
+        let mut writer = BoundedExport::default();
+        let result = crate::export::write_events_csv_with_policy(
+            conn,
+            self.db_version,
+            &buckets,
+            bucket_id,
+            start,
+            end,
+            limit,
+            &mut writer,
+            true,
+        );
+        writer.finish(result)
+    }
+
     pub fn insert_events(
         &mut self,
         conn: &Connection,
@@ -1025,6 +1220,9 @@ impl DatastoreInstance {
                 &data as &dyn ToSql,
             ]);
             match res {
+                Ok(0) => {
+                    return Err(DatastoreError::InternalError("Event insert skipped".into()));
+                }
                 Ok(_) => {
                     self.update_endtime(&mut bucket, event);
                     let rowid = conn.last_insert_rowid();
@@ -1047,6 +1245,25 @@ impl DatastoreInstance {
         bucket_id: &str,
         event_ids: Vec<i64>,
     ) -> Result<(), DatastoreError> {
+        self.delete_events_inner(conn, bucket_id, event_ids, false)
+    }
+
+    pub(crate) fn delete_existing_events(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+        event_ids: Vec<i64>,
+    ) -> Result<(), DatastoreError> {
+        self.delete_events_inner(conn, bucket_id, event_ids, true)
+    }
+
+    fn delete_events_inner(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+        event_ids: Vec<i64>,
+        require_existing: bool,
+    ) -> Result<(), DatastoreError> {
         let mut bucket = self.get_bucket(bucket_id)?;
         let mut stmt = match conn.prepare_cached(
             "
@@ -1063,6 +1280,9 @@ impl DatastoreInstance {
         for id in event_ids {
             let res = stmt.execute([&bucket.bid.unwrap(), &id as &dyn ToSql]);
             match res {
+                Ok(0) if require_existing => {
+                    return Err(DatastoreError::NoSuchEvent(bucket_id.into(), id));
+                }
                 Ok(_) => {}
                 Err(err) => {
                     return Err(DatastoreError::InternalError(format!(
@@ -1218,7 +1438,8 @@ impl DatastoreInstance {
             Some(last_event) => last_event,
             None => {
                 // last heartbeat was not in cache, fetch from DB
-                let mut last_event_vec = self.get_events(conn, bucket_id, None, None, Some(1))?;
+                let mut last_event_vec =
+                    self.get_events_unclipped_strict(conn, bucket_id, None, None, Some(1))?;
                 match last_event_vec.pop() {
                     Some(last_event) => last_event,
                     None => {
@@ -1369,7 +1590,7 @@ impl DatastoreInstance {
                             "Failed to read events in bucket {bucket_id}: {err}"
                         )));
                     }
-                    warn!("Failed to read events in bucket {}: {}", bucket_id, err);
+                    warn!("Failed to read events: {:?}", err.sqlite_error_code());
                     break;
                 }
             };
@@ -1389,7 +1610,7 @@ impl DatastoreInstance {
                             "Corrupt event in bucket {bucket_id}: {err}"
                         )));
                     }
-                    warn!("Corrupt event in bucket {}: {}", bucket_id, err);
+                    warn!("Corrupt event skipped during read");
                 }
             };
         }
@@ -1586,19 +1807,38 @@ impl DatastoreInstance {
             }
         };
         let timestamp = Utc::now().timestamp();
-        if let Err(err) = stmt.execute(params![key, data, &timestamp]) {
-            return Err(DatastoreError::InternalError(format!(
-                "Failed to insert key-value pair: {key}: {err}"
-            )));
+        let changed = stmt
+            .execute(params![key, data, &timestamp])
+            .map_err(|err| {
+                DatastoreError::InternalError(format!(
+                    "Failed to insert key-value pair: {:?}",
+                    err.sqlite_error_code()
+                ))
+            })?;
+        if changed != 1 {
+            return Err(DatastoreError::InternalError(
+                "Key-value insert skipped".into(),
+            ));
         }
         Ok(())
     }
 
     pub fn delete_key_value(&self, conn: &Connection, key: &str) -> Result<(), DatastoreError> {
-        conn.execute("DELETE FROM key_value WHERE key = ?1", [key])
+        let changed = conn
+            .execute("DELETE FROM key_value WHERE key = ?1", [key])
             .map_err(|error| {
                 DatastoreError::InternalError(format!("Failed to delete key-value pair: {error}"))
             })?;
+        if changed == 0
+            && !matches!(
+                self.get_key_value(conn, key),
+                Err(DatastoreError::NoSuchKey(_))
+            )
+        {
+            return Err(DatastoreError::InternalError(
+                "Key-value delete skipped".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1651,9 +1891,9 @@ impl DatastoreInstance {
         match result {
             Ok(settings) => {
                 for row in settings {
-                    // Unwrap to String or panic on SQL row if type is invalid. Can't happen with a
-                    // properly initialized table.
-                    let (key, value) = row.unwrap();
+                    let (key, value) = row.map_err(|_| {
+                        DatastoreError::InternalError("Invalid stored setting".into())
+                    })?;
                     // Only return keys starting with "settings.".
                     if !key.starts_with("settings.") {
                         continue;

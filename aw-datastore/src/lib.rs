@@ -23,6 +23,7 @@ mod legacy_import;
 mod privacy_filter;
 pub mod recovery;
 mod request_channel;
+mod sync_replica;
 mod worker;
 
 pub use self::datastore::DatastoreInstance;
@@ -32,7 +33,10 @@ pub use self::datastore::NEWEST_DB_VERSION;
 
 pub use self::worker::Datastore;
 pub use self::worker::LegacyImportOptions;
-pub use self::worker::{DurableMutation, DurableReceipt, DurableSettingReceipt};
+pub use self::worker::{
+    DurableImportBucket, DurableImportReceipt, DurableMutation, DurableReceipt,
+    DurableSettingReceipt,
+};
 
 #[derive(Clone)]
 pub enum DatastoreMethod {

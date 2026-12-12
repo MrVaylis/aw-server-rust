@@ -7,6 +7,8 @@ extern crate tokio;
 
 #[cfg(feature = "agent")]
 pub mod agent_queue;
+#[cfg(feature = "agent")]
+pub mod agent_runtime;
 pub mod blocking;
 pub mod classes;
 pub mod config;

@@ -14,10 +14,59 @@ use crate::datastore::{
 };
 use crate::DatastoreError;
 
+pub(crate) const MAX_NATIVE_EXPORT_EVENTS: u64 = 4096;
+pub(crate) const MAX_NATIVE_EXPORT_BYTES: usize = 4 * 1024 * 1024 - 256;
+
+#[derive(Default)]
+pub(crate) struct BoundedExport {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+impl Write for BoundedExport {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > MAX_NATIVE_EXPORT_BYTES.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(std::io::Error::other("export limit exceeded"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl BoundedExport {
+    pub(crate) fn finish(
+        self,
+        result: Result<(), DatastoreError>,
+    ) -> Result<Vec<u8>, DatastoreError> {
+        if self.exceeded {
+            return Err(DatastoreError::InvalidEvent("export exceeds limits".into()));
+        }
+        result?;
+        Ok(self.bytes)
+    }
+}
+
 struct EventRows<'a> {
     conn: &'a Connection,
     db_version: i32,
     bucket: &'a Bucket,
+    strict: bool,
+}
+
+/// Native JSON carries decimal IDs and exact nanoseconds alongside the
+/// historical seconds field. Legacy exports keep their existing Event shape.
+#[derive(Serialize)]
+struct NativeExportEvent<'a> {
+    id: String,
+    timestamp: DateTime<Utc>,
+    duration: f64,
+    duration_ns: String,
+    data: &'a serde_json::Map<String, serde_json::Value>,
 }
 
 impl Serialize for EventRows<'_> {
@@ -42,8 +91,25 @@ impl Serialize for EventRows<'_> {
             // Match get_events' default range, clipping and corrupt-row policy.
             // i64::MIN so None starttime includes pre-epoch events, like get_events.
             match crate::datastore::parse_event_row(row, Some((i64::MIN, i64::MAX))) {
+                Ok(event) if self.strict => {
+                    let id = event
+                        .id
+                        .ok_or_else(|| S::Error::custom("export event has no ID"))?;
+                    let nanos = event
+                        .duration
+                        .num_nanoseconds()
+                        .ok_or_else(|| S::Error::custom("invalid export duration"))?;
+                    seq.serialize_element(&NativeExportEvent {
+                        id: id.to_string(),
+                        timestamp: event.timestamp,
+                        duration: nanos as f64 / 1_000_000_000.0,
+                        duration_ns: nanos.to_string(),
+                        data: &event.data,
+                    })?;
+                }
                 Ok(event) => seq.serialize_element(&event)?,
-                Err(err) => warn!("Corrupt event in bucket {}: {}", self.bucket.id, err),
+                Err(_) if self.strict => return Err(S::Error::custom("corrupt event in export")),
+                Err(_) => warn!("Corrupt event skipped during export"),
             }
         }
         seq.end()
@@ -54,6 +120,7 @@ struct ExportBucket<'a> {
     conn: &'a Connection,
     db_version: i32,
     bucket: &'a Bucket,
+    strict: bool,
 }
 
 impl Serialize for ExportBucket<'_> {
@@ -76,6 +143,7 @@ impl Serialize for ExportBucket<'_> {
                 conn: self.conn,
                 db_version: self.db_version,
                 bucket: self.bucket,
+                strict: self.strict,
             },
         )?;
         map.end()
@@ -87,12 +155,15 @@ struct ExportBuckets<'a> {
     db_version: i32,
     buckets: &'a HashMap<String, Bucket>,
     selected: Option<&'a str>,
+    strict: bool,
 }
 
 impl Serialize for ExportBuckets<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        for (id, bucket) in self.buckets {
+        let mut buckets: Vec<_> = self.buckets.iter().collect();
+        buckets.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        for (id, bucket) in buckets {
             if self.selected.is_none() || self.selected == Some(id.as_str()) {
                 map.serialize_entry(
                     id,
@@ -100,6 +171,7 @@ impl Serialize for ExportBuckets<'_> {
                         conn: self.conn,
                         db_version: self.db_version,
                         bucket,
+                        strict: self.strict,
                     },
                 )?;
             }
@@ -114,6 +186,17 @@ pub(crate) fn write_export(
     buckets: &HashMap<String, Bucket>,
     selected: Option<&str>,
     writer: impl Write,
+) -> Result<(), DatastoreError> {
+    write_export_with_policy(conn, db_version, buckets, selected, writer, false)
+}
+
+pub(crate) fn write_export_with_policy(
+    conn: &Connection,
+    db_version: i32,
+    buckets: &HashMap<String, Bucket>,
+    selected: Option<&str>,
+    writer: impl Write,
+    strict: bool,
 ) -> Result<(), DatastoreError> {
     if let Some(id) = selected {
         if !buckets.contains_key(id) {
@@ -132,6 +215,7 @@ pub(crate) fn write_export(
                 db_version,
                 buckets,
                 selected,
+                strict,
             },
         },
     )
@@ -314,7 +398,32 @@ pub(crate) fn write_events_csv(
     starttime_opt: Option<DateTime<Utc>>,
     endtime_opt: Option<DateTime<Utc>>,
     limit_opt: Option<u64>,
+    writer: impl Write,
+) -> Result<(), DatastoreError> {
+    write_events_csv_with_policy(
+        conn,
+        db_version,
+        buckets,
+        bucket_id,
+        starttime_opt,
+        endtime_opt,
+        limit_opt,
+        writer,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_events_csv_with_policy(
+    conn: &Connection,
+    db_version: i32,
+    buckets: &HashMap<String, Bucket>,
+    bucket_id: &str,
+    starttime_opt: Option<DateTime<Utc>>,
+    endtime_opt: Option<DateTime<Utc>>,
+    limit_opt: Option<u64>,
     mut writer: impl Write,
+    strict: bool,
 ) -> Result<(), DatastoreError> {
     let bucket = match buckets.get(bucket_id) {
         Some(bucket) => bucket,
@@ -419,8 +528,13 @@ pub(crate) fn write_events_csv(
     })? {
         let event = match parse_event_row(row, clip) {
             Ok(event) => event,
-            Err(err) => {
-                warn!("Corrupt event in bucket {}: {}", bucket_id, err);
+            Err(_) if strict => {
+                return Err(DatastoreError::CorruptEvent(
+                    "corrupt event in CSV export".into(),
+                ))
+            }
+            Err(_) => {
+                warn!("Corrupt event skipped during CSV export");
                 continue;
             }
         };

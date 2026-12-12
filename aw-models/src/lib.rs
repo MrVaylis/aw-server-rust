@@ -20,6 +20,7 @@ mod bucket;
 mod duration;
 mod event;
 mod info;
+pub mod native_sync;
 pub mod paths;
 mod query;
 mod settings;

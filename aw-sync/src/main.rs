@@ -78,6 +78,8 @@ struct Opts {
 enum Commands {
     /// Copy an explicitly selected interval between two local native profiles.
     NativeCopy(native_copy::NativeCopy),
+    /// Explicit, bounded local snapshot and delta operations; no daemon or transport.
+    NativeFile(native_copy::NativeFile),
     /// Daemon subcommand
     /// Starts aw-sync as a daemon, which will sync every 5 minutes.
     Daemon {
@@ -209,7 +211,10 @@ fn parse_list(arg: &str) -> Result<Vec<String>, clap::Error> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let opts: Opts = Opts::parse();
-    if let Some(Commands::NativeCopy(ref args)) = opts.command {
+    if matches!(
+        &opts.command,
+        Some(Commands::NativeCopy(_) | Commands::NativeFile(_))
+    ) {
         if opts.host != "127.0.0.1"
             || opts.port.is_some()
             || opts.config.is_some()
@@ -217,9 +222,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             || opts.testing
             || opts.sync_dir.is_some()
         {
-            return Err("native-copy uses its own explicit profile and port arguments".into());
+            return Err("native sync uses its own explicit profile arguments".into());
         }
-        return native_copy::run(args);
+        return match opts.command.as_ref() {
+            Some(Commands::NativeCopy(args)) => native_copy::run(args),
+            Some(Commands::NativeFile(args)) => native_copy::run_file(args),
+            _ => unreachable!(),
+        };
     }
     let verbose = opts.verbose;
 
@@ -421,7 +430,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         Commands::Dedupe { bucket, dry_run } => dedupe::run_dedupe(&client, bucket, dry_run)?,
-        Commands::NativeCopy(_) => unreachable!("native copy is handled before legacy startup"),
+        Commands::NativeCopy(_) | Commands::NativeFile(_) => {
+            unreachable!("native sync is handled before legacy startup")
+        }
     }
 
     // Needed to give the datastores some time to commit before program is shut down.

@@ -2362,6 +2362,98 @@ mod api_tests {
         assert_eq!(cache.stats().entries, 1);
     }
 
+    #[test]
+    fn query_eventcount_cache_and_reader_follow_effective_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("count-cache.sqlite");
+        let server = setup_file_testserver(path.to_str().unwrap());
+        let state = server.state::<endpoints::ServerState>().unwrap();
+        assert!(state.reader.is_some());
+        let cache = std::sync::Arc::clone(&state.query_cache);
+        let client = Client::untracked(server).expect("valid instance");
+
+        let res = client
+            .post("/api/0/buckets/count-cache")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .body(
+                json!({"id": "count-cache", "type": "test", "client": "test", "hostname": "test"})
+                    .to_string(),
+            )
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok);
+
+        let count = |query: &str, cache_enabled: bool| {
+            let res = client
+                .post(format!("/api/0/query?cache={cache_enabled}"))
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(
+                    json!({
+                        "timeperiods": ["2000-01-01T00:00:00Z/2000-01-02T00:00:00Z"],
+                        "query": [query]
+                    })
+                    .to_string(),
+                )
+                .dispatch();
+            let status = res.status();
+            let body = res.into_string().unwrap();
+            assert_eq!(status, Status::Ok, "{body}");
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value.as_array().unwrap().len(), 1);
+            value[0].as_f64().expect("count must be a scalar number")
+        };
+        let insert = |timestamp: &str| {
+            let res = client
+                .post("/api/0/buckets/count-cache/events")
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(json!([{"timestamp": timestamp, "duration": 60, "data": {}}]).to_string())
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok);
+        };
+
+        let plain = r#"RETURN = query_bucket_eventcount("count-cache");"#;
+        assert_eq!(count(plain, true), 0.0);
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(count(plain, true), 0.0);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(count(plain, false), 0.0);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 1);
+
+        // Запись внутри периода инвалидирует скалярный результат, а reader
+        // видит её при следующем запросе после flush.
+        insert("2000-01-01T12:00:00Z");
+        assert_eq!(cache.stats().entries, 0);
+        assert!(cache.pending_generation().is_some());
+        assert_eq!(count(plain, true), 1.0);
+        assert_eq!(cache.pending_generation(), None);
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(count(plain, false), 1.0);
+
+        // Изменённые DSL-границы читают вне периода HTTP-запроса. Записи
+        // туда должны быть видны через reader с cache=true и cache=false;
+        // результат такого запроса не должен попадать в cache.
+        let legacy = r#"STARTTIME = "2010-01-01T00:00:00Z"; ENDTIME = "2011-01-01T00:00:00Z"; RETURN = query_bucket_eventcount("count-cache");"#;
+        assert_eq!(count(legacy, true), 0.0);
+        assert_eq!(cache.stats().entries, 1);
+        for (index, cache_enabled) in [true, false].into_iter().enumerate() {
+            insert(&format!("2010-01-0{}T12:00:00Z", index + 1));
+            assert!(cache.pending_generation().is_some());
+            assert_eq!(cache.stats().entries, 1);
+            assert_eq!(count(legacy, cache_enabled), (index + 1) as f64);
+            assert_eq!(cache.pending_generation(), None);
+            assert_eq!(cache.stats().entries, 1);
+        }
+        assert_eq!(count(legacy, true), 2.0);
+        assert_eq!(cache.stats().entries, 1);
+        let hits = cache.stats().hits;
+        assert_eq!(count(plain, true), 1.0);
+        assert_eq!(cache.stats().hits, hits + 1);
+    }
+
     /// End-to-end check of the finished-period query cache: a past period is
     /// served from cache, and a write overlapping it invalidates the entry.
     #[test]

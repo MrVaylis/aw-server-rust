@@ -11,12 +11,23 @@ pub type ReadOnlyQueryFn =
 
 pub fn fill_env(env: &mut VarEnv) {
     env.insert(
+        "nop".to_string(),
+        DataType::ReadOnlyFunction("nop".to_string(), qfunctions::nop),
+    );
+    env.insert(
         "print".to_string(),
         DataType::ReadOnlyFunction("print".to_string(), qfunctions::print),
     );
     env.insert(
         "query_bucket".to_string(),
         DataType::Function("query_bucket".to_string(), qfunctions::query_bucket),
+    );
+    env.insert(
+        "query_bucket_eventcount".to_string(),
+        DataType::Function(
+            "query_bucket_eventcount".to_string(),
+            qfunctions::query_bucket_eventcount,
+        ),
     );
     env.insert(
         "query_bucket_names".to_string(),
@@ -104,6 +115,13 @@ pub fn fill_env(env: &mut VarEnv) {
         DataType::Function("split_url_events".to_string(), qfunctions::split_url_events),
     );
     env.insert(
+        "simplify_window_titles".to_string(),
+        DataType::Function(
+            "simplify_window_titles".to_string(),
+            qfunctions::simplify_window_titles,
+        ),
+    );
+    env.insert(
         "concat".to_string(),
         DataType::Function("concat".to_string(), qfunctions::concat),
     );
@@ -125,15 +143,75 @@ pub fn fill_env(env: &mut VarEnv) {
     );
 }
 
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn p05_registry_matches_exact_function_union() {
+        let mut env = VarEnv::new();
+        fill_env(&mut env);
+        let mut names: Vec<_> = env.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "categorize",
+                "chunk_events_by_key",
+                "concat",
+                "contains",
+                "exclude_keyvals",
+                "filter_keyvals",
+                "filter_keyvals_regex",
+                "filter_period_intersect",
+                "find_bucket",
+                "flood",
+                "limit_events",
+                "merge_events_by_keys",
+                "merge_subwatcher_fields",
+                "nop",
+                "period_union",
+                "print",
+                "query_bucket",
+                "query_bucket_eventcount",
+                "query_bucket_names",
+                "simplify_window_titles",
+                "sort_by_duration",
+                "sort_by_timestamp",
+                "split_url_events",
+                "sum_durations",
+                "tag",
+                "union_no_overlap",
+            ]
+        );
+        for (name, value) in &env {
+            match value {
+                DataType::Function(registered, _) | DataType::ReadOnlyFunction(registered, _) => {
+                    assert_eq!(name, registered);
+                }
+                other => panic!("Invalid registry entry: {other:?}"),
+            }
+        }
+    }
+}
+
 mod qfunctions {
     use aw_datastore::Datastore;
     use aw_models::Event;
     use aw_transform::classify::{CategoryRule, Rule};
+    use fancy_regex::Regex;
+    use serde_json::Value;
+    use std::sync::OnceLock;
 
     use super::validate;
     use crate::DataType;
     use crate::QueryError;
     use crate::VarEnv;
+
+    pub fn nop(args: &[&DataType], _env: &VarEnv, _ds: &Datastore) -> Result<DataType, QueryError> {
+        validate::args_length(args, 0)?;
+        Ok(DataType::Number(1.0))
+    }
 
     pub fn print(
         args: &[&DataType],
@@ -180,6 +258,75 @@ mod qfunctions {
             ret.push(DataType::Event(event));
         }
         Ok(DataType::List(ret))
+    }
+
+    pub fn query_bucket_eventcount(
+        args: Vec<DataType>,
+        env: &VarEnv,
+        ds: &Datastore,
+    ) -> Result<DataType, QueryError> {
+        validate::args_length(&args, 1)?;
+        let bucket_id: String = args.into_iter().next().unwrap().try_into()?;
+        let interval = validate::get_timeinterval(env)?;
+        match ds.get_event_count(
+            bucket_id.as_str(),
+            Some(*interval.start()),
+            Some(*interval.end()),
+        ) {
+            Ok(count) => Ok(DataType::Number(count as f64)),
+            Err(aw_datastore::DatastoreError::NoSuchBucket(_)) => Err(QueryError::BucketNotFound(
+                format!("Failed to find bucket '{bucket_id}'"),
+            )),
+            Err(e) => Err(QueryError::BucketQueryError(format!(
+                "Failed to query bucket: {e:?}"
+            ))),
+        }
+    }
+
+    pub fn simplify_window_titles(
+        args: Vec<DataType>,
+        _env: &VarEnv,
+        _ds: &Datastore,
+    ) -> Result<DataType, QueryError> {
+        validate::args_length(&args, 2)?;
+        let mut args = args.into_iter();
+        let events: Vec<Event> = args.next().unwrap().try_into()?;
+        let key: String = args.next().unwrap().try_into()?;
+
+        // Python re включает в \s также управляющие символы U+001C–U+001F.
+        static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+        let [prefix, fps, leading_dot] = PATTERNS.get_or_init(|| {
+            [
+                Regex::new(r"^\([0-9]+\)[\s\u{001C}-\u{001F}]*").unwrap(),
+                Regex::new(r"FPS:[\s\u{001C}-\u{001F}]+[0-9.]+").unwrap(),
+                Regex::new(r"^(●|\*)[\s\u{001C}-\u{001F}]*").unwrap(),
+            ]
+        });
+
+        let mut result = Vec::with_capacity(events.len());
+        for mut event in events {
+            let window_title = key == "title" && event.data.contains_key("app");
+            let value = event.data.get_mut(&key).ok_or_else(|| {
+                QueryError::InvalidFunctionParameters(format!(
+                    "simplify_window_titles requires event data key '{key}'"
+                ))
+            })?;
+            let title = value.as_str().ok_or_else(|| {
+                QueryError::InvalidFunctionParameters(format!(
+                    "simplify_window_titles requires string values for key '{key}'"
+                ))
+            })?;
+            let simplified = prefix.replace_all(title, "");
+            let simplified = if window_title {
+                let simplified = fps.replace_all(&simplified, "FPS: ...");
+                leading_dot.replace_all(&simplified, "").into_owned()
+            } else {
+                simplified.into_owned()
+            };
+            *value = Value::String(simplified);
+            result.push(DataType::Event(event));
+        }
+        Ok(DataType::List(result))
     }
 
     pub fn query_bucket_names(
@@ -690,6 +837,7 @@ mod qfunctions {
 mod validate {
     use crate::{DataType, QueryError, VarEnv};
     use aw_models::TimeInterval;
+    use chrono::{DateTime, Utc};
 
     pub fn args_length<T>(args: &[T], len: usize) -> Result<(), QueryError> {
         if args.len() != len {
@@ -702,27 +850,27 @@ mod validate {
         Ok(())
     }
 
+    // Обе функции чтения используют одну эффективную пару границ.
+    // TIMEINTERVAL при присваивании обновляет STARTTIME и ENDTIME,
+    // а последующие присваивания отдельных границ заменяют их независимо.
     pub fn get_timeinterval(env: &VarEnv) -> Result<TimeInterval, QueryError> {
-        let interval_str = match env.get("TIMEINTERVAL") {
-            Some(data_ti) => match data_ti {
-                DataType::String(ti_str) => ti_str,
-                _ => {
-                    return Err(QueryError::TimeIntervalError(
-                        "TIMEINTERVAL is not of type string!".to_string(),
-                    ))
-                }
-            },
-            None => {
-                return Err(QueryError::TimeIntervalError(
-                    "TIMEINTERVAL not defined!".to_string(),
-                ))
-            }
-        };
-        match TimeInterval::new_from_string(interval_str) {
-            Ok(ti) => Ok(ti),
-            Err(_e) => Err(QueryError::TimeIntervalError(format!(
-                "Failed to parse TIMEINTERVAL: {interval_str}"
+        let parse_bound = |name| match env.get(name) {
+            Some(DataType::String(value)) => DateTime::parse_from_rfc3339(value)
+                .map(|date| date.with_timezone(&Utc))
+                .map_err(|_| {
+                    QueryError::TimeIntervalError(format!("Invalid {name}: expected RFC3339"))
+                }),
+            _ => Err(QueryError::TimeIntervalError(format!(
+                "Invalid {name}: expected a string"
             ))),
+        };
+        let start = parse_bound("STARTTIME")?;
+        let end = parse_bound("ENDTIME")?;
+        if end < start {
+            return Err(QueryError::TimeIntervalError(
+                "ENDTIME must not precede STARTTIME".to_owned(),
+            ));
         }
+        Ok(TimeInterval::new(start, end))
     }
 }

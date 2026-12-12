@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::thread;
@@ -17,6 +17,7 @@ use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 
+use aw_models::native_sync::{exact_timestamp_ns, SyncPublication, SyncReceipt};
 use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
@@ -162,15 +163,8 @@ fn spawn_integrity_check(path: String) {
                     "Database integrity check (quick_check) passed in {:.2?}",
                     start.elapsed()
                 ),
-                Ok(problems) => error!(
-                    "Database integrity check FAILED for {path}: {}. \
-                     ActivityWatch may be slow or lose data. Stop aw-server, back up \
-                     the file, then recover it with \
-                     `sqlite3 <db> .recover | sqlite3 <new db>` \
-                     (https://sqlite.org/recovery.html) or restore a backup.",
-                    problems.join("; ")
-                ),
-                Err(e) => warn!("Could not run database integrity check on {path}: {e}"),
+                Ok(problems) => error!("Database integrity check failed ({} reported problems); stop the writer and review recovery", problems.len()),
+                Err(e) => warn!("Could not run database integrity check: {:?}", e.sqlite_error_code()),
             }
         });
     if let Err(e) = spawned {
@@ -241,6 +235,7 @@ impl fmt::Debug for Datastore {
 pub enum Response {
     Export(File, Option<String>),
     ExportCsv(File),
+    NativeExport(Vec<u8>),
     Empty(),
     Bucket(Bucket),
     BucketMap(HashMap<String, Bucket>),
@@ -252,6 +247,8 @@ pub enum Response {
     KeyValues(HashMap<String, String>),
     DurableReceipt(DurableReceipt),
     DurableSettingReceipt(DurableSettingReceipt),
+    DurableImportReceipt(DurableImportReceipt),
+    SyncReceipt(SyncReceipt),
 }
 
 /// Результат одной атомарно зафиксированной v1-операции. Идентификаторы
@@ -275,12 +272,100 @@ pub struct DurableSettingReceipt {
 pub enum DurableMutation {
     Events(Vec<Event>),
     Heartbeat(Event, f64),
+    CreateBucket {
+        client: String,
+        bucket_type: String,
+        data: serde_json::Map<String, serde_json::Value>,
+    },
+    UpdateBucket {
+        client: String,
+        bucket_type: String,
+        data: serde_json::Map<String, serde_json::Value>,
+    },
+    DeleteBucket,
+    UpdateEvent(Event),
+    DeleteEvents(Vec<i64>),
+    CompareAndUpdateEvent {
+        event: Event,
+        expected_event: Event,
+    },
+    CompareAndDeleteEvent {
+        event_id: i64,
+        expected_event: Event,
+    },
+}
+
+/// Strict import input: unlike legacy TryVec, no invalid event is discarded.
+#[derive(Debug)]
+pub struct DurableImportBucket {
+    pub bucket: Bucket,
+    pub events: Vec<Event>,
+}
+
+// Даже после импорта с явными ID оставляем SQLite запас для автоматической
+// нумерации (более 34 лет при 1000 событий в секунду).
+pub(crate) const MAX_IMPORT_EVENT_ID: i64 = i64::MAX - (1 << 40);
+
+impl DurableImportBucket {
+    /// Validate the typed native import contract for both HTTP and Rust callers.
+    pub fn validate(&self) -> Result<(), DatastoreError> {
+        let bucket = &self.bucket;
+        if !valid_native_key(&bucket.id, 512)
+            || !valid_native_key(&bucket.client, 128)
+            || !valid_native_key(&bucket._type, 128)
+            || bucket.hostname.is_empty()
+            || bucket.hostname.len() > 512
+            || bucket.hostname.chars().any(char::is_control)
+            || bucket.bid.is_some()
+            || bucket.events.is_some()
+            || bucket.last_updated.is_some()
+        {
+            return Err(DatastoreError::InvalidEvent("invalid import bucket".into()));
+        }
+        let mut start = None;
+        let mut end = None;
+        for event in &self.events {
+            if event
+                .id
+                .is_some_and(|id| !(1..=MAX_IMPORT_EVENT_ID).contains(&id))
+            {
+                return Err(DatastoreError::InvalidEvent("invalid import event".into()));
+            }
+            let event_end = native_event_end(event)
+                .ok_or_else(|| DatastoreError::InvalidEvent("invalid import event".into()))?;
+            start = Some(start.map_or(event.timestamp, |previous: DateTime<Utc>| {
+                previous.min(event.timestamp)
+            }));
+            end = Some(end.map_or(event_end, |previous: DateTime<Utc>| previous.max(event_end)));
+        }
+        if bucket.metadata.start.is_some() && bucket.metadata.start != start
+            || bucket.metadata.end.is_some() && bucket.metadata.end != end
+        {
+            return Err(DatastoreError::InvalidEvent(
+                "invalid import bucket bounds".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DurableImportReceipt {
+    pub request_id: String,
+    pub event_ids: BTreeMap<String, Vec<String>>,
 }
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Command {
     Export(Option<String>, File),
+    NativeExport(Option<String>),
+    NativeExportCsv(
+        String,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<u64>,
+    ),
     ExportCsv(
         String,
         Option<DateTime<Utc>>,
@@ -298,8 +383,12 @@ pub enum Command {
     InitializeDurable(),
     DurableWrite(String, String, String, DurableMutation),
     GetDurableReceipt(String, String),
+    DurableImport(String, String, Vec<DurableImportBucket>),
+    DurableSyncPublication(SyncPublication),
+    GetDurableImportReceipt(String),
     DurableSettingWrite(String, String, String, Option<String>),
     GetDurableSettingReceipt(String, String),
+    GetM6PrivacySnapshot(),
     GetEvent(String, i64),
     GetEvents(
         String,
@@ -319,6 +408,7 @@ pub enum Command {
     DeleteEventsById(String, Vec<i64>),
     ForceCommit(),
     GetKeyValues(String),
+    GetNativeSettings(),
     GetKeyValue(String),
     SetKeyValue(String, String),
     SetKeyValueAndCommit(String, String),
@@ -351,7 +441,49 @@ impl Command {
 /// filters inserts/heartbeats, so every write/delete of this key (and startup)
 /// must reload the engine. RefreshPrivacyFilter exists for explicit reloads.
 const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
-const STOPWATCH_BUCKET_TYPE: &str = "general.stopwatch";
+const M6_PRIVACY_KEY: &str = "settings.m6.privacy";
+const MAX_M6_PRIVACY_BYTES: usize = 256 * 1024;
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum M6PrivacyAction {
+    Drop,
+    Redact,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct M6PrivacyRule {
+    enabled: bool,
+    action: M6PrivacyAction,
+    pattern: String,
+    field: String,
+    #[serde(
+        default,
+        deserialize_with = "m6_privacy_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    bucket_prefix: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "m6_privacy_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    replacement: Option<String>,
+}
+
+fn m6_privacy_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize<'de>>::deserialize(deserializer).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct M6PrivacySetting {
+    revision: String,
+    value: Vec<M6PrivacyRule>,
+}
 
 fn _unwrap_empty_response(response: Response) -> Result<(), DatastoreError> {
     match response {
@@ -477,9 +609,12 @@ struct DatastoreWorker {
     rollback: bool,
     last_heartbeat: HashMap<String, Option<Event>>,
     privacy_engine: PrivacyFilterEngine,
+    privacy_integrity_failed: bool,
+    read_only: bool,
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    reader_metadata_version: Option<i64>,
 }
 
 impl DatastoreWorker {
@@ -493,26 +628,269 @@ impl DatastoreWorker {
             rollback: false,
             last_heartbeat: HashMap::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
+            privacy_integrity_failed: false,
+            read_only: false,
             reader: false,
+            reader_metadata_version: None,
         }
     }
 
-    /// Replace the in-memory engine from `settings.privacy_filters`.
-    /// Only an absent key clears the engine, so deleting the setting actually
-    /// disables filtering. Parse errors and query errors keep the previous
-    /// engine: unfiltering on a bad save or a transient database error would
-    /// silently store the events these rules exist to keep out.
+    /// При повреждении сохранённой политики блокируем поступающие события.
+    /// Отсутствие обеих настроек допустимо для нового профиля.
     fn reload_privacy_engine(&mut self, ds: &DatastoreInstance, conn: &Connection) {
-        match ds.get_key_value(conn, PRIVACY_FILTERS_KEY) {
-            Ok(json_str) => match PrivacyFilterEngine::from_json(&json_str) {
-                Ok(engine) => self.privacy_engine = engine,
-                Err(e) => warn!("Failed to parse privacy_filters setting: {e}"),
-            },
-            Err(DatastoreError::NoSuchKey(_)) => {
-                self.privacy_engine = PrivacyFilterEngine::new(vec![]);
+        let result = Self::privacy_values(ds, conn).and_then(|(managed, effective)| {
+            if managed.is_some() {
+                Self::m6_privacy_snapshot(managed.as_deref(), effective.as_deref())
+                    .map(|(_, _, engine)| engine)
+            } else if let Some(raw) = effective {
+                PrivacyFilterEngine::from_json(&raw).map_err(|_| Self::privacy_integrity_error())
+            } else {
+                Ok(PrivacyFilterEngine::new(vec![]))
             }
-            Err(e) => warn!("Failed to load privacy_filters setting: {e:?}"),
+        });
+        match result {
+            Ok(engine) => self.activate_privacy_engine(engine),
+            Err(_) => {
+                warn!("Privacy policy unavailable; incoming events will be dropped");
+                self.fail_closed_privacy();
+            }
         }
+    }
+
+    fn activate_privacy_engine(&mut self, engine: PrivacyFilterEngine) {
+        self.privacy_engine = engine;
+        self.privacy_integrity_failed = false;
+        self.last_heartbeat.clear();
+    }
+
+    fn fail_closed_privacy(&mut self) {
+        self.privacy_engine = Self::closed_privacy_engine();
+        self.privacy_integrity_failed = true;
+        self.last_heartbeat.clear();
+        // Не допускаем последующих команд в этой транзакции после потери
+        // целостности; latch сохраняется даже при ошибке outer commit.
+        self.commit = true;
+    }
+
+    fn closed_privacy_engine() -> PrivacyFilterEngine {
+        // Внутренний аварийный drop-all: правило без field сопоставляется
+        // с каждым событием. Никогда не сериализуем его в настройки пользователя.
+        serde_json::from_str(r#"{"rules":[{"enabled":true,"action":"drop","pattern":".*"}]}"#)
+            .expect("fixed internal fail-closed privacy engine")
+    }
+
+    fn privacy_integrity_error() -> DatastoreError {
+        DatastoreError::InternalError("Privacy policy integrity check failed".into())
+    }
+
+    fn invalid_privacy_rule() -> DatastoreError {
+        DatastoreError::InvalidEvent("invalid privacy policy".into())
+    }
+
+    fn privacy_values(
+        ds: &DatastoreInstance,
+        conn: &Connection,
+    ) -> Result<(Option<String>, Option<String>), DatastoreError> {
+        let read = |key| match ds.get_key_value(conn, key) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(DatastoreError::NoSuchKey(_)) => Ok(None),
+            Err(_) => Err(Self::privacy_integrity_error()),
+        };
+        let managed = read(M6_PRIVACY_KEY)?;
+        let effective = read(PRIVACY_FILTERS_KEY)?;
+        let has_ledger: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='aw_v1_setting_receipts')",
+            [], |row| row.get(0),
+        ).map_err(|_| Self::privacy_integrity_error())?;
+        let receipt_count: u64 = if has_ledger {
+            conn.query_row(
+                "SELECT COUNT(*) FROM aw_v1_setting_receipts WHERE key=?1",
+                [M6_PRIVACY_KEY],
+                |row| row.get(0),
+            )
+            .map_err(|_| Self::privacy_integrity_error())?
+        } else {
+            0
+        };
+        // Каждая новая ревизия имеет ровно один durable receipt. Повтор
+        // запроса не увеличивает ни счётчик, ни revision.
+        if let Some(raw) = managed.as_deref() {
+            if raw.len() > MAX_M6_PRIVACY_BYTES {
+                return Err(Self::privacy_integrity_error());
+            }
+            let setting: M6PrivacySetting =
+                serde_json::from_str(raw).map_err(|_| Self::privacy_integrity_error())?;
+            if receipt_count == 0 || setting.revision != receipt_count.to_string() {
+                return Err(Self::privacy_integrity_error());
+            }
+        } else if receipt_count != 0 {
+            return Err(Self::privacy_integrity_error());
+        }
+        Ok((managed, effective))
+    }
+
+    fn build_m6_privacy_engine(
+        rules: &[M6PrivacyRule],
+    ) -> Result<PrivacyFilterEngine, DatastoreError> {
+        let bounded = |text: &str, max| {
+            text.encode_utf16().count() <= max && !text.chars().any(char::is_control)
+        };
+        let segment = |text: &str| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        if rules.len() > 100 {
+            return Err(Self::invalid_privacy_rule());
+        }
+        for rule in rules {
+            if rule.pattern.trim().is_empty()
+                || !bounded(&rule.pattern, 500)
+                || !bounded(&rule.field, 200)
+                || rule.field.split('.').count() > 8
+                || !rule.field.split('.').all(segment)
+                || rule.bucket_prefix.as_deref().is_some_and(|prefix| {
+                    prefix.is_empty()
+                        || !bounded(prefix, 256)
+                        || !prefix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                })
+                || rule
+                    .replacement
+                    .as_deref()
+                    .is_some_and(|replacement| !bounded(replacement, 500))
+                || (rule.action == M6PrivacyAction::Redact
+                    && rule.replacement.as_deref().is_none_or(str::is_empty))
+                || regex::RegexBuilder::new(&rule.pattern)
+                    .size_limit(256 * 1024)
+                    .build()
+                    .is_err()
+            {
+                return Err(Self::invalid_privacy_rule());
+            }
+        }
+        let raw = serde_json::to_string(rules).map_err(|_| Self::invalid_privacy_rule())?;
+        if raw.len() > MAX_M6_PRIVACY_BYTES {
+            return Err(Self::invalid_privacy_rule());
+        }
+        // Не возвращаем ошибки regex/serde с содержимым пользовательского правила.
+        PrivacyFilterEngine::from_json(&raw).map_err(|_| Self::invalid_privacy_rule())
+    }
+
+    fn parse_m6_privacy(
+        raw: &str,
+    ) -> Result<(u64, Vec<M6PrivacyRule>, PrivacyFilterEngine), DatastoreError> {
+        if raw.len() > MAX_M6_PRIVACY_BYTES {
+            return Err(Self::invalid_privacy_rule());
+        }
+        let setting: M6PrivacySetting =
+            serde_json::from_str(raw).map_err(|_| Self::invalid_privacy_rule())?;
+        let revision = setting
+            .revision
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == setting.revision)
+            .ok_or_else(Self::invalid_privacy_rule)?;
+        let engine = Self::build_m6_privacy_engine(&setting.value)?;
+        Ok((revision, setting.value, engine))
+    }
+
+    fn m6_privacy_snapshot(
+        managed: Option<&str>,
+        effective: Option<&str>,
+    ) -> Result<(u64, Vec<M6PrivacyRule>, PrivacyFilterEngine), DatastoreError> {
+        let corrupt = Self::privacy_integrity_error;
+        if let Some(managed) = managed {
+            let (revision, rules, engine) =
+                Self::parse_m6_privacy(managed).map_err(|_| corrupt())?;
+            let effective = effective
+                .filter(|raw| raw.len() <= MAX_M6_PRIVACY_BYTES)
+                .ok_or_else(corrupt)?;
+            let effective: Vec<M6PrivacyRule> =
+                serde_json::from_str(effective).map_err(|_| corrupt())?;
+            if rules != effective {
+                return Err(corrupt());
+            }
+            return Ok((revision, rules, engine));
+        }
+        // Не принимаем неизвестную legacy-политику за пустую M6-ревизию:
+        // её замена требует отдельной миграции с сохранением прежних правил.
+        if let Some(effective) = effective {
+            if effective.len() > MAX_M6_PRIVACY_BYTES
+                || !serde_json::from_str::<Vec<M6PrivacyRule>>(effective)
+                    .is_ok_and(|rules| rules.is_empty())
+            {
+                return Err(corrupt());
+            }
+        }
+        Ok((0, vec![], PrivacyFilterEngine::new(vec![])))
+    }
+
+    fn current_m6_privacy(
+        &mut self,
+        ds: &DatastoreInstance,
+        conn: &Connection,
+    ) -> Result<(u64, Vec<M6PrivacyRule>), DatastoreError> {
+        let result = Self::privacy_values(ds, conn);
+        let (managed, effective) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.fail_closed_privacy();
+                return Err(error);
+            }
+        };
+        let (revision, rules, expected) =
+            match Self::m6_privacy_snapshot(managed.as_deref(), effective.as_deref()) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    // Валидная unmanaged legacy-политика остаётся действующей;
+                    // M6 её не перезаписывает. Повреждённую политику блокируем.
+                    if managed.is_some()
+                        || effective
+                            .as_deref()
+                            .is_none_or(|raw| PrivacyFilterEngine::from_json(raw).is_err())
+                    {
+                        self.fail_closed_privacy();
+                    }
+                    return Err(error);
+                }
+            };
+        let effective_matches = match (self.privacy_engine.to_json(), expected.to_json()) {
+            (Ok(actual), Ok(expected)) => actual == expected,
+            _ => false,
+        };
+        if !effective_matches {
+            self.fail_closed_privacy();
+            return Err(Self::privacy_integrity_error());
+        }
+        Ok((revision, rules))
+    }
+
+    fn guard_legacy_privacy_write(
+        &mut self,
+        ds: &DatastoreInstance,
+        conn: &Connection,
+        key: &str,
+    ) -> Result<(), DatastoreError> {
+        if crate::sync_replica::is_internal_key(key) {
+            return Err(crate::sync_replica::conflict());
+        }
+        if key == M6_PRIVACY_KEY {
+            return Err(Self::invalid_privacy_rule());
+        }
+        if key == PRIVACY_FILTERS_KEY {
+            match Self::privacy_values(ds, conn) {
+                Ok((Some(_), _)) => return Err(Self::invalid_privacy_rule()),
+                Ok((None, _)) => (),
+                Err(error) => {
+                    self.fail_closed_privacy();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn windows_recovery_source(
@@ -589,6 +967,7 @@ impl DatastoreWorker {
             DatastoreMethod::FileReadOnly(_) | DatastoreMethod::FileReader(_)
         );
         self.reader = matches!(&method, DatastoreMethod::FileReader(_));
+        self.read_only = read_only;
 
         let confirmed_absolute = self
             .legacy_import_opts
@@ -888,9 +1267,22 @@ impl DatastoreWorker {
             let mut tx: Transaction = match conn.transaction_with_behavior(tx_behavior) {
                 Ok(tx) => tx,
                 Err(err) => {
-                    error!("Unable to start transaction! {:?}", err);
-                    // Wait 1s before retrying
-                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    error!("Unable to start transaction: {:?}", err.sqlite_error_code());
+                    // SQLite уже выждал busy_timeout. Не оставляем запрос или
+                    // Close навечно в очереди при постоянной ошибке BEGIN.
+                    match self
+                        .responder
+                        .poll_timeout(std::time::Duration::from_secs(1))
+                    {
+                        Ok(Some((request, sender))) => {
+                            sender.respond(Err(durable_sql_error(err)));
+                            if matches!(request, Command::Close()) {
+                                break;
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(_) => break,
+                    }
                     continue;
                 }
             };
@@ -901,6 +1293,7 @@ impl DatastoreWorker {
             // view) and not a durable re-query (a read error would leave the
             // uncommitted engine in place: fail-open after a rolled-back delete).
             let privacy_engine_at_tx_start = self.privacy_engine.clone();
+            let privacy_integrity_failed_at_tx_start = self.privacy_integrity_failed;
             tx.set_drop_behavior(DropBehavior::Rollback);
 
             self.uncommitted_events = 0;
@@ -932,7 +1325,12 @@ impl DatastoreWorker {
                 };
                 batch_open = true;
                 let response = self.handle_request(request, &mut ds, &tx);
-                if self.commit || self.quit {
+                // SQLITE_FULL, IOERR и RAISE(ROLLBACK) могут завершить всю
+                // транзакцию. Следующая команда не должна попасть в autocommit.
+                if tx.is_autocommit() {
+                    self.rollback = true;
+                }
+                if self.commit || self.quit || self.rollback {
                     deferred_ack = Some((response_sender, response));
                     break;
                 }
@@ -976,23 +1374,24 @@ impl DatastoreWorker {
                 }
                 Err(err) => {
                     error!(
-                        "Failed to commit datastore transaction ({} events lost): {err}",
-                        self.uncommitted_events
+                        "Failed to commit datastore transaction ({} events lost): {:?}",
+                        self.uncommitted_events,
+                        err.sqlite_error_code()
                     );
-                    // Continue instead of panicking — the worker thread survives this
-                    // transient failure (e.g. SQLITE_FULL on disk full). Note: clients
-                    // already received success responses before the commit, so they won't
-                    // know to retry. Rolled-back events create a gap in the timeline;
-                    // watchers will resume sending heartbeats from current state, but the
-                    // specific batch of events is permanently lost.
-                    //
+                    // При ошибке фиксации вставки или heartbeat клиент получит
+                    // ошибку через deferred_ack после восстановления кэша.
                     // Restore the pre-transaction engine. Reloading from the durable
                     // connection is not enough: if that read fails, keep-on-error would
                     // preserve the uncommitted engine (empty after a rolled-back delete).
-                    self.privacy_engine = privacy_engine_at_tx_start;
+                    // При обнаруженной corruption нельзя восстановить
+                    // потенциально ослабленный snapshot вместо drop-all.
+                    if !self.privacy_integrity_failed {
+                        self.privacy_engine = privacy_engine_at_tx_start;
+                        self.privacy_integrity_failed = privacy_integrity_failed_at_tx_start;
+                    }
                     // Восстановить кэш только из durable состояния после rollback.
                     self.last_heartbeat.clear();
-                    if ds.reload_buckets(&conn).is_err() {
+                    if !conn.is_autocommit() || ds.reload_buckets(&conn).is_err() {
                         self.quit = true;
                     }
                     if let Some((sender, _)) = deferred_ack.take() {
@@ -1016,10 +1415,16 @@ impl DatastoreWorker {
         key: &str,
         data: &str,
     ) -> Result<Response, DatastoreError> {
-        ds.insert_key_value(tx, key, data)?;
+        self.guard_legacy_privacy_write(ds, tx, key)?;
         if key == PRIVACY_FILTERS_KEY {
-            self.reload_privacy_engine(ds, tx);
+            let engine =
+                PrivacyFilterEngine::from_json(data).map_err(|_| Self::invalid_privacy_rule())?;
+            ds.insert_key_value(tx, key, data)
+                .map_err(|_| Self::privacy_integrity_error())?;
+            self.activate_privacy_engine(engine);
+            return Ok(Response::Empty());
         }
+        ds.insert_key_value(tx, key, data)?;
         Ok(Response::Empty())
     }
 
@@ -1029,17 +1434,63 @@ impl DatastoreWorker {
         ds: &mut DatastoreInstance,
         tx: &Transaction,
     ) -> Result<Response, DatastoreError> {
+        // В общей транзакции могут быть уже принятые записи. Ошибка второго
+        // SQL-оператора должна отменить только текущую составную команду.
+        let compound = match &request {
+            Command::CreateBucket(bucket) => bucket.events.is_some(),
+            Command::InsertEvents(_, events) => events.len() > 1,
+            Command::InitializeDurable()
+            | Command::RenameBucket(..)
+            | Command::DeleteBucket(_)
+            | Command::DeleteEventsById(..)
+            | Command::MigrateHostname(_)
+            | Command::MigrateTestBucketNames() => true,
+            _ => false,
+        };
+        if !compound {
+            return self.execute_request(request, ds, tx);
+        }
+        tx.execute_batch("SAVEPOINT aw_compound")
+            .map_err(durable_sql_error)?;
+        let result = self.execute_request(request, ds, tx);
+        if result.is_err() {
+            self.last_heartbeat.clear();
+            if tx
+                .execute_batch("ROLLBACK TO aw_compound; RELEASE aw_compound")
+                .is_err()
+                || ds.reload_buckets(tx).is_err()
+            {
+                self.rollback = true;
+                return Err(DatastoreError::InternalError(
+                    "Compound write rollback failed".into(),
+                ));
+            }
+        } else if let Err(error) = tx.execute_batch("RELEASE aw_compound") {
+            self.rollback = true;
+            return Err(durable_sql_error(error));
+        }
+        result
+    }
+
+    fn execute_request(
+        &mut self,
+        request: Command,
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+    ) -> Result<Response, DatastoreError> {
         if self.reader {
-            // The writer may have created, deleted or renamed buckets since
-            // the cache was loaded: before any read that depends on the
-            // bucket list, compare a one-row signature of the buckets table
-            // and reload when it differs. Cheap compared to the read itself.
-            let depends_on_buckets =
-                matches!(request, Command::GetBuckets()) || request.read_bucket_id().is_some();
-            if depends_on_buckets && ds.buckets_changed(tx).unwrap_or(true) {
-                if let Err(e) = ds.reload_buckets(tx) {
-                    warn!("Reader failed to reload bucket list: {e:?}");
+            // Сигнатура имён не меняется при обновлении метаданных или
+            // границ событий. Для выдачи бакетов сверяем версию WAL-снимка.
+            if matches!(request, Command::GetBuckets() | Command::GetBucket(_)) {
+                let version: i64 = tx
+                    .pragma_query_value(None, "data_version", |row| row.get(0))
+                    .map_err(durable_sql_error)?;
+                if self.reader_metadata_version != Some(version) {
+                    ds.reload_buckets(tx)?;
+                    self.reader_metadata_version = Some(version);
                 }
+            } else if request.read_bucket_id().is_some() && ds.buckets_changed(tx)? {
+                ds.reload_buckets(tx)?;
             }
         }
         match request {
@@ -1055,6 +1506,7 @@ impl DatastoreWorker {
                         "Durable writer requires WAL and synchronous=FULL".into(),
                     ));
                 }
+                self.commit = true;
                 tx.execute_batch(
                     "CREATE TABLE IF NOT EXISTS aw_v1_receipts (
                     bucketrow INTEGER NOT NULL,
@@ -1069,10 +1521,24 @@ impl DatastoreWorker {
                     fingerprint TEXT NOT NULL,
                     receipt TEXT NOT NULL,
                     PRIMARY KEY (key, request_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS aw_v1_bucket_receipts (
+                    bucket TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    receipt TEXT NOT NULL,
+                    PRIMARY KEY (bucket, request_id)
+                ) WITHOUT ROWID;
+                INSERT OR IGNORE INTO aw_v1_bucket_receipts
+                    SELECT b.name, r.request_id, r.fingerprint, r.receipt
+                    FROM aw_v1_receipts r JOIN buckets b ON b.id = r.bucketrow;
+                CREATE TABLE IF NOT EXISTS aw_v1_import_receipts (
+                    request_id TEXT PRIMARY KEY NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    receipt TEXT NOT NULL
                 ) WITHOUT ROWID",
                 )
                 .map_err(durable_sql_error)?;
-                self.commit = true;
                 Ok(Response::Empty())
             }
             Command::DurableWrite(bucket, request_id, fingerprint, mutation) => {
@@ -1097,13 +1563,84 @@ impl DatastoreWorker {
                 result.map(Response::DurableReceipt)
             }
             Command::GetDurableReceipt(bucket, request_id) => {
-                let row = ds
-                    .get_bucket(&bucket)?
-                    .bid
-                    .ok_or_else(|| DatastoreError::NoSuchBucket(bucket.clone()))?;
-                read_durable_receipt(tx, row, &request_id)?
+                read_bucket_receipt(tx, &bucket, &request_id)?
                     .map(|(_, receipt)| Response::DurableReceipt(receipt))
                     .ok_or(DatastoreError::NoSuchKey(request_id))
+            }
+            Command::DurableImport(request_id, fingerprint, buckets) => {
+                self.commit = true;
+                tx.execute_batch("SAVEPOINT aw_v1_import")
+                    .map_err(durable_sql_error)?;
+                let result = self.durable_import(ds, tx, &request_id, &fingerprint, buckets);
+                if result.is_err() {
+                    let rollback =
+                        tx.execute_batch("ROLLBACK TO aw_v1_import; RELEASE aw_v1_import");
+                    self.last_heartbeat.clear();
+                    if rollback.is_err() || ds.reload_buckets(tx).is_err() {
+                        self.rollback = true;
+                        return Err(DatastoreError::InternalError(
+                            "Import rollback failed".into(),
+                        ));
+                    }
+                } else if let Err(error) = tx.execute_batch("RELEASE aw_v1_import") {
+                    self.rollback = true;
+                    return Err(durable_sql_error(error));
+                }
+                result.map(Response::DurableImportReceipt)
+            }
+            Command::GetDurableImportReceipt(request_id) => read_import_receipt(tx, &request_id)?
+                .map(|(_, receipt)| Response::DurableImportReceipt(receipt))
+                .ok_or(DatastoreError::NoSuchKey(request_id)),
+            Command::DurableSyncPublication(publication) => {
+                if self.read_only {
+                    return Err(DatastoreError::InternalError(
+                        "Sync publication requires a writer".into(),
+                    ));
+                }
+                self.commit = true;
+                // Сверяем политику с сохранёнными настройками в этой транзакции.
+                self.reload_privacy_engine(ds, tx);
+                if self.privacy_integrity_failed {
+                    return Err(Self::privacy_integrity_error());
+                }
+                tx.execute_batch("SAVEPOINT aw_native_sync")
+                    .map_err(durable_sql_error)?;
+                let mut cache_changed = false;
+                let result = crate::sync_replica::publish(
+                    ds,
+                    tx,
+                    &self.privacy_engine,
+                    publication,
+                    &mut cache_changed,
+                );
+                if result.is_err() {
+                    let rollback =
+                        tx.execute_batch("ROLLBACK TO aw_native_sync; RELEASE aw_native_sync");
+                    self.last_heartbeat.clear();
+                    if rollback.is_err() || (cache_changed && ds.reload_buckets(tx).is_err()) {
+                        self.rollback = true;
+                        return Err(DatastoreError::InternalError(
+                            "Sync publication rollback failed".into(),
+                        ));
+                    }
+                } else if let Err(error) = tx.execute_batch("RELEASE aw_native_sync") {
+                    self.rollback = true;
+                    return Err(durable_sql_error(error));
+                }
+                result.map(Response::SyncReceipt)
+            }
+            Command::GetNativeSettings() => {
+                let mut values = HashMap::new();
+                for key in ["settings.webui.appearance", "settings.aw-notify.enabled"] {
+                    match ds.get_key_value(tx, key) {
+                        Ok(value) => {
+                            values.insert(key.to_owned(), value);
+                        }
+                        Err(DatastoreError::NoSuchKey(_)) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(Response::KeyValues(values))
             }
             Command::DurableSettingWrite(key, request_id, fingerprint, value) => {
                 // Только явно поддерживаемые типизированные настройки.
@@ -1116,6 +1653,29 @@ impl DatastoreWorker {
                     "settings.aw-notify.enabled" => {
                         matches!(value.as_deref(), None | Some("true" | "false"))
                     }
+                    M6_PRIVACY_KEY => value.is_some(),
+                    "settings.m6.categories"
+                    | "settings.m6.views"
+                    | "settings.m6.alerts"
+                    | "settings.m6.preferences" => value.as_deref().is_some_and(|raw| {
+                        if raw.len() > 256 * 1024 {
+                            return false;
+                        }
+                        let Ok(serde_json::Value::Object(object)) = serde_json::from_str(raw)
+                        else {
+                            return false;
+                        };
+                        let Some(revision) =
+                            object.get("revision").and_then(serde_json::Value::as_str)
+                        else {
+                            return false;
+                        };
+                        object.len() == 2
+                            && object.contains_key("value")
+                            && revision
+                                .parse::<u64>()
+                                .is_ok_and(|number| number > 0 && number.to_string() == revision)
+                    }),
                     _ => false,
                 };
                 if !valid {
@@ -1126,14 +1686,19 @@ impl DatastoreWorker {
                 self.commit = true;
                 tx.execute_batch("SAVEPOINT aw_v1_setting_write")
                     .map_err(durable_sql_error)?;
-                let result = Self::durable_setting_write(
-                    ds,
-                    tx,
-                    &key,
-                    &request_id,
-                    &fingerprint,
-                    value.as_deref(),
-                );
+                let result = if key == M6_PRIVACY_KEY {
+                    self.durable_privacy_write(ds, tx, &request_id, &fingerprint, value.as_deref())
+                } else {
+                    Self::durable_setting_write(
+                        ds,
+                        tx,
+                        &key,
+                        &request_id,
+                        &fingerprint,
+                        value.as_deref(),
+                    )
+                    .map(|receipt| (receipt, None))
+                };
                 if result.is_err() {
                     if tx
                         .execute_batch(
@@ -1150,17 +1715,39 @@ impl DatastoreWorker {
                     self.rollback = true;
                     return Err(durable_sql_error(error));
                 }
-                result.map(Response::DurableSettingReceipt)
+                result.map(|(receipt, engine)| {
+                    // Сначала успешно освобождён savepoint. Других команд до
+                    // outer commit нет; при rollback work_loop восстановит snapshot.
+                    if let Some(engine) = engine {
+                        self.activate_privacy_engine(engine);
+                    }
+                    Response::DurableSettingReceipt(receipt)
+                })
             }
             Command::GetDurableSettingReceipt(key, request_id) => {
                 read_setting_receipt(tx, &key, &request_id)?
                     .map(|(_, receipt)| Response::DurableSettingReceipt(receipt))
                     .ok_or(DatastoreError::NoSuchKey(request_id))
             }
+            Command::GetM6PrivacySnapshot() => {
+                // Одна worker-транзакция: M6 revision, legacy mirror и
+                // реально применяемый in-memory engine сверяются вместе.
+                let (revision, rules) = self.current_m6_privacy(ds, tx)?;
+                let value = serde_json::json!({"revision": revision.to_string(), "value": rules});
+                serde_json::to_string(&value)
+                    .map(Response::KeyValue)
+                    .map_err(|_| Self::privacy_integrity_error())
+            }
             Command::ReloadBuckets() => match ds.reload_buckets(tx) {
                 Ok(()) => Ok(Response::Empty()),
                 Err(e) => Err(e),
             },
+            Command::NativeExport(bucket_id) => ds
+                .native_export(tx, bucket_id.as_deref())
+                .map(Response::NativeExport),
+            Command::NativeExportCsv(bucket_id, start, end, limit) => ds
+                .native_export_csv(tx, &bucket_id, start, end, limit)
+                .map(Response::NativeExport),
             Command::Export(bucket_id, mut file) => {
                 let mut writer = BufWriter::new(&mut file);
                 let name = ds.write_export(tx, bucket_id.as_deref(), &mut writer)?;
@@ -1226,8 +1813,7 @@ impl DatastoreWorker {
                         self.uncommitted_events += events.len();
                         self.last_heartbeat.insert(bucketname.to_string(), None); // invalidate last_heartbeat cache
 
-                        // Manual timer changes must be durable before the UI confirms them.
-                        self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
+                        self.commit = true;
                         Ok(Response::EventList(events))
                     }
                     Err(e) => Err(e),
@@ -1265,7 +1851,7 @@ impl DatastoreWorker {
                 ) {
                     Ok(e) => {
                         self.uncommitted_events += 1;
-                        self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
+                        self.commit = true;
                         Ok(Response::Event(e))
                     }
                     Err(e) => Err(e),
@@ -1304,7 +1890,7 @@ impl DatastoreWorker {
                 self.last_heartbeat.remove(&bucketname);
                 match ds.delete_events_by_id(tx, &bucketname, event_ids) {
                     Ok(()) => {
-                        self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
+                        self.commit = true;
                         Ok(Response::Empty())
                     }
                     Err(e) => Err(e),
@@ -1315,7 +1901,10 @@ impl DatastoreWorker {
                 Ok(Response::Empty())
             }
             Command::GetKeyValues(pattern) => match ds.get_key_values(tx, pattern.as_str()) {
-                Ok(result) => Ok(Response::KeyValues(result)),
+                Ok(mut result) => {
+                    result.retain(|key, _| !crate::sync_replica::is_internal_key(key));
+                    Ok(Response::KeyValues(result))
+                }
                 Err(e) => Err(e),
             },
             Command::SetKeyValue(key, data) => {
@@ -1329,6 +1918,9 @@ impl DatastoreWorker {
                 Ok(Response::Empty())
             }
             Command::SetJsonFieldAndCommit(key, field, value) => {
+                if crate::sync_replica::is_internal_key(&key) {
+                    return Err(crate::sync_replica::conflict());
+                }
                 // Read inside the worker's transaction: a caller-side snapshot
                 // could overwrite settings changed by an intervening request.
                 let existing = match ds.get_key_value(tx, &key) {
@@ -1345,20 +1937,26 @@ impl DatastoreWorker {
                 self.commit = true;
                 Ok(Response::Empty())
             }
+            Command::GetKeyValue(key) if crate::sync_replica::is_internal_key(&key) => {
+                Err(DatastoreError::NoSuchKey(key))
+            }
             Command::GetKeyValue(key) => match ds.get_key_value(tx, &key) {
                 Ok(result) => Ok(Response::KeyValue(result)),
                 Err(e) => Err(e),
             },
-            Command::DeleteKeyValue(key) => match ds.delete_key_value(tx, &key) {
-                Ok(()) => {
-                    if key == PRIVACY_FILTERS_KEY {
-                        self.reload_privacy_engine(ds, tx);
+            Command::DeleteKeyValue(key) => {
+                self.guard_legacy_privacy_write(ds, tx, &key)?;
+                match ds.delete_key_value(tx, &key) {
+                    Ok(()) => {
+                        if key == PRIVACY_FILTERS_KEY {
+                            self.reload_privacy_engine(ds, tx);
+                        }
+                        self.commit = true;
+                        Ok(Response::Empty())
                     }
-                    self.commit = true;
-                    Ok(Response::Empty())
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             Command::RefreshPrivacyFilter() => {
                 self.reload_privacy_engine(ds, tx);
                 Ok(Response::Empty())
@@ -1369,6 +1967,7 @@ impl DatastoreWorker {
                 match ds.rename_bucket(tx, &old_id, &new_id) {
                     Ok(()) => {
                         self.commit = true;
+                        sync_renamed_receipts(tx, Some(&new_id))?;
                         Ok(Response::Empty())
                     }
                     Err(e) => Err(e),
@@ -1379,6 +1978,7 @@ impl DatastoreWorker {
                     Ok(count) => {
                         if count > 0 {
                             self.commit = true;
+                            sync_renamed_receipts(tx, None)?;
                         }
                         Ok(Response::Count(count as i64))
                     }
@@ -1393,6 +1993,7 @@ impl DatastoreWorker {
                     Ok(count) => {
                         if count > 0 {
                             self.commit = true;
+                            sync_renamed_receipts(tx, None)?;
                         }
                         Ok(Response::Count(count as i64))
                     }
@@ -1404,6 +2005,40 @@ impl DatastoreWorker {
                 Ok(Response::Empty())
             }
         }
+    }
+
+    fn durable_privacy_write(
+        &mut self,
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+        request_id: &str,
+        fingerprint: &str,
+        value: Option<&str>,
+    ) -> Result<(DurableSettingReceipt, Option<PrivacyFilterEngine>), DatastoreError> {
+        let raw = value.ok_or_else(Self::invalid_privacy_rule)?;
+        let (next_revision, rules, engine) = Self::parse_m6_privacy(raw)?;
+        let (current_revision, _) = self.current_m6_privacy(ds, tx)?;
+        if let Some((previous, receipt)) = read_setting_receipt(tx, M6_PRIVACY_KEY, request_id)? {
+            if previous != fingerprint {
+                return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+            }
+            return Ok((receipt, None));
+        }
+        if current_revision.checked_add(1) != Some(next_revision) {
+            return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+        }
+        let effective = serde_json::to_string(&rules).map_err(|_| Self::invalid_privacy_rule())?;
+        let receipt = Self::durable_setting_write(
+            ds,
+            tx,
+            M6_PRIVACY_KEY,
+            request_id,
+            fingerprint,
+            Some(raw),
+        )?;
+        ds.insert_key_value(tx, PRIVACY_FILTERS_KEY, &effective)
+            .map_err(|_| Self::privacy_integrity_error())?;
+        Ok((receipt, Some(engine)))
     }
 
     fn durable_setting_write(
@@ -1431,7 +2066,7 @@ impl DatastoreWorker {
         };
         let encoded = serde_json::to_string(&receipt)
             .map_err(|_| DatastoreError::InternalError("Invalid setting receipt".into()))?;
-        tx.execute("INSERT INTO aw_v1_setting_receipts (key, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![key, request_id, fingerprint, encoded]).map_err(durable_sql_error)?;
+        insert_receipt(tx, "INSERT INTO aw_v1_setting_receipts (key, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![key, request_id, fingerprint, encoded])?;
         Ok(receipt)
     }
 
@@ -1444,22 +2079,147 @@ impl DatastoreWorker {
         fingerprint: &str,
         mutation: DurableMutation,
     ) -> Result<DurableReceipt, DatastoreError> {
-        let row = ds
-            .get_bucket(bucket)?
-            .bid
-            .ok_or_else(|| DatastoreError::NoSuchBucket(bucket.into()))?;
-        if let Some((previous, receipt)) = read_durable_receipt(tx, row, request_id)? {
+        if let Some((previous, receipt)) = read_bucket_receipt(tx, bucket, request_id)? {
             if previous != fingerprint {
                 return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
             }
             return Ok(receipt);
         }
-        let (accepted, stored) = match mutation {
+        // Повтор уже подтверждённого запроса возвращает исходный receipt.
+        // Новые записи проверяем и для прямых вызовов Rust без HTTP-валидации.
+        if !valid_native_key(bucket, 512) || !valid_native_key(request_id, 64) {
+            return Err(DatastoreError::InvalidEvent("invalid write key".into()));
+        }
+        let valid_insert = |event: &Event| event.id.is_none() && native_event_end(event).is_some();
+        match &mutation {
+            DurableMutation::Events(events)
+                if events.is_empty() || events.len() > 16 || !events.iter().all(valid_insert) =>
+            {
+                return Err(DatastoreError::InvalidEvent("invalid insert events".into()));
+            }
+            DurableMutation::Heartbeat(event, pulse)
+                if !valid_insert(event) || !(0.0..=60.0).contains(pulse) =>
+            {
+                return Err(DatastoreError::InvalidEvent("invalid heartbeat".into()));
+            }
+            DurableMutation::UpdateEvent(event)
+                if !event.id.is_some_and(|id| id > 0) || native_event_end(event).is_none() =>
+            {
+                return Err(DatastoreError::InvalidEvent("invalid update event".into()));
+            }
+            DurableMutation::DeleteEvents(ids)
+                if ids.is_empty() || ids.len() > 128 || ids.iter().any(|id| *id <= 0) =>
+            {
+                return Err(DatastoreError::InvalidEvent("invalid delete IDs".into()));
+            }
+            DurableMutation::CreateBucket {
+                client,
+                bucket_type,
+                ..
+            }
+            | DurableMutation::UpdateBucket {
+                client,
+                bucket_type,
+                ..
+            } if !valid_native_key(client, 128) || !valid_native_key(bucket_type, 128) => {
+                return Err(DatastoreError::InvalidEvent(
+                    "invalid bucket metadata".into(),
+                ));
+            }
+            DurableMutation::CompareAndUpdateEvent {
+                event,
+                expected_event,
+            } => {
+                let id = event
+                    .id
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| DatastoreError::InvalidEvent("missing event ID".into()))?;
+                if native_event_end(event).is_none() {
+                    return Err(DatastoreError::InvalidEvent("invalid CAS event".into()));
+                }
+                Self::compare_expected_event(ds, tx, bucket, id, expected_event)?;
+            }
+            DurableMutation::CompareAndDeleteEvent {
+                event_id,
+                expected_event,
+            } => {
+                Self::compare_expected_event(ds, tx, bucket, *event_id, expected_event)?;
+            }
+            _ => {}
+        }
+        let row = match &mutation {
+            DurableMutation::CreateBucket {
+                client,
+                bucket_type,
+                data,
+            } => {
+                let requested = Bucket {
+                    bid: None,
+                    id: bucket.into(),
+                    _type: bucket_type.clone(),
+                    client: client.clone(),
+                    hostname: "!local".into(),
+                    created: None,
+                    data: data.clone(),
+                    metadata: Default::default(),
+                    events: None,
+                    last_updated: None,
+                };
+                match ds.create_bucket(tx, requested) {
+                    Ok(()) | Err(DatastoreError::BucketAlreadyExists(_)) => (),
+                    Err(error) => return Err(error),
+                }
+                // Verify the exact persisted metadata within the transaction,
+                // including the existing-bucket case, without a second request.
+                let (row, stored_type, stored_client, hostname, stored_data): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    String,
+                ) = tx
+                    .query_row(
+                        "SELECT id, type, client, hostname, data FROM buckets WHERE name=?1",
+                        [bucket],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .map_err(durable_sql_error)?;
+                let stored_data: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&stored_data).map_err(|_| {
+                        DatastoreError::InternalError("invalid stored bucket metadata".into())
+                    })?;
+                if stored_type != *bucket_type
+                    || stored_client != *client
+                    || hostname != "!local"
+                    || stored_data != *data
+                {
+                    return Err(DatastoreError::BucketAlreadyExists(bucket.into()));
+                }
+                row
+            }
+            _ => ds
+                .get_bucket(bucket)?
+                .bid
+                .ok_or_else(|| DatastoreError::NoSuchBucket(bucket.into()))?,
+        };
+        let (accepted, event_ids) = match mutation {
+            DurableMutation::CreateBucket { .. } => (1, Vec::new()),
             DurableMutation::Events(events) => {
                 let accepted = events.len();
                 let filtered = self.privacy_engine.filter_events(bucket, events);
                 self.last_heartbeat.remove(bucket);
-                (accepted, ds.insert_events(tx, bucket, filtered)?)
+                (
+                    accepted,
+                    stored_event_ids(ds.insert_events(tx, bucket, filtered)?)?,
+                )
             }
             DurableMutation::Heartbeat(event, pulsetime) => {
                 // A late heartbeat must not replace the chronologically latest
@@ -1475,18 +2235,53 @@ impl DatastoreWorker {
                     )?],
                     None => Vec::new(),
                 };
-                (1, stored)
+                (1, stored_event_ids(stored)?)
+            }
+            DurableMutation::UpdateBucket {
+                client,
+                bucket_type,
+                data,
+            } => {
+                ds.update_bucket_metadata(tx, bucket, client, bucket_type, data)?;
+                self.last_heartbeat.remove(bucket);
+                (1, Vec::new())
+            }
+            DurableMutation::DeleteBucket => {
+                ds.delete_bucket(tx, bucket)?;
+                self.last_heartbeat.remove(bucket);
+                (1, Vec::new())
+            }
+            DurableMutation::UpdateEvent(event)
+            | DurableMutation::CompareAndUpdateEvent { event, .. } => {
+                let event = self
+                    .privacy_engine
+                    .filter_event(bucket, event)
+                    .ok_or_else(|| {
+                        DatastoreError::InvalidEvent("event rejected by privacy policy".into())
+                    })?;
+                ds.update_existing_event(tx, bucket, &event)?;
+                self.last_heartbeat.remove(bucket);
+                (1, stored_event_ids(vec![event])?)
+            }
+            DurableMutation::CompareAndDeleteEvent { event_id, .. } => {
+                ds.delete_existing_events(tx, bucket, vec![event_id])?;
+                self.last_heartbeat.remove(bucket);
+                (1, vec![event_id.to_string()])
+            }
+            DurableMutation::DeleteEvents(ids) => {
+                let mut unique = HashSet::new();
+                let mut deleted = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    if !unique.insert(*id) {
+                        return Err(DatastoreError::InvalidEvent("duplicate event ID".into()));
+                    }
+                    deleted.push(id.to_string());
+                }
+                ds.delete_existing_events(tx, bucket, ids)?;
+                self.last_heartbeat.remove(bucket);
+                (deleted.len(), deleted)
             }
         };
-        let event_ids = stored
-            .iter()
-            .map(|event| {
-                event
-                    .id
-                    .map(|id| id.to_string())
-                    .ok_or_else(|| DatastoreError::InternalError("Stored event has no ID".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let receipt = DurableReceipt {
             request_id: request_id.into(),
             accepted,
@@ -1495,10 +2290,196 @@ impl DatastoreWorker {
         let encoded = serde_json::to_string(&receipt).map_err(|_| {
             DatastoreError::InternalError("Unable to encode durable receipt".into())
         })?;
-        tx.execute("INSERT INTO aw_v1_receipts (bucketrow, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![row, request_id, fingerprint, encoded]).map_err(durable_sql_error)?;
+        insert_receipt(tx, "INSERT INTO aw_v1_receipts (bucketrow, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![row, request_id, fingerprint, encoded])?;
+        insert_receipt(tx, "INSERT INTO aw_v1_bucket_receipts (bucket, request_id, fingerprint, receipt) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![bucket, request_id, fingerprint, encoded])?;
         Ok(receipt)
     }
+
+    fn compare_expected_event(
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+        bucket: &str,
+        event_id: i64,
+        expected: &Event,
+    ) -> Result<(), DatastoreError> {
+        let conflict = || DatastoreError::InvalidEvent("event conflict".into());
+        if event_id <= 0
+            || !expected.id.is_some_and(|id| id > 0)
+            || native_event_end(expected).is_none()
+        {
+            return Err(DatastoreError::InvalidEvent(
+                "invalid CAS expectation".into(),
+            ));
+        }
+        if expected.id != Some(event_id) {
+            return Err(conflict());
+        }
+        let current = ds
+            .get_event(tx, bucket, event_id)
+            .map_err(|error| match error {
+                DatastoreError::NoSuchBucket(_) | DatastoreError::NoSuchEvent(_, _) => conflict(),
+                other => other,
+            })?;
+        // Event::PartialEq deliberately ignores ID; CAS compares it explicitly.
+        if current.id != expected.id
+            || current.timestamp != expected.timestamp
+            || current.duration != expected.duration
+            || current.data != expected.data
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    fn durable_import(
+        &mut self,
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+        request_id: &str,
+        fingerprint: &str,
+        buckets: Vec<DurableImportBucket>,
+    ) -> Result<DurableImportReceipt, DatastoreError> {
+        if let Some((previous, receipt)) = read_import_receipt(tx, request_id)? {
+            if previous != fingerprint {
+                return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+            }
+            return Ok(receipt);
+        }
+        if !valid_native_key(request_id, 64)
+            || buckets.len() > 128
+            || buckets
+                .iter()
+                .fold(0usize, |total, b| total.saturating_add(b.events.len()))
+                > 4096
+        {
+            return Err(DatastoreError::InvalidEvent("import exceeds limits".into()));
+        }
+        let mut bucket_ids = HashSet::new();
+        for item in &buckets {
+            item.validate()?;
+            if !bucket_ids.insert(item.bucket.id.as_str()) {
+                return Err(DatastoreError::InvalidEvent("invalid import bucket".into()));
+            }
+        }
+        drop(bucket_ids);
+        // Never reuse previously allocated IDs, including deleted events. Explicit
+        // IDs are inserted before automatically allocated IDs across all buckets.
+        let high_water: i64 = tx
+            .query_row(
+                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'), 0)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(durable_sql_error)?;
+        let mut explicit = HashSet::new();
+        let mut pending = BTreeMap::new();
+        for mut item in buckets {
+            let id = item.bucket.id.clone();
+            // Bounds are derived from the events actually persisted by SQLite.
+            item.bucket.metadata = Default::default();
+            ds.create_bucket(tx, item.bucket)?;
+            let mut events = Vec::with_capacity(item.events.len());
+            for event in item.events {
+                if let Some(id) = event.id {
+                    if id <= high_water || !explicit.insert(id) {
+                        return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+                    }
+                }
+                let event = self
+                    .privacy_engine
+                    .filter_event(&id, event)
+                    .ok_or_else(|| {
+                        DatastoreError::InvalidEvent("import rejected by privacy policy".into())
+                    })?;
+                events.push(event);
+            }
+            pending.insert(id, events);
+        }
+        let mut event_ids = BTreeMap::new();
+        for (bucket, events) in &mut pending {
+            for event in events.iter_mut().filter(|event| event.id.is_some()) {
+                let stored = ds.insert_events(tx, bucket, vec![event.clone()])?;
+                event.id = Some(stored.first().and_then(|event| event.id).ok_or_else(|| {
+                    DatastoreError::InternalError("Import event has no ID".into())
+                })?);
+            }
+        }
+        for (bucket, events) in pending {
+            let mut ids = Vec::with_capacity(events.len());
+            for event in events {
+                let id = if let Some(id) = event.id {
+                    id
+                } else {
+                    ds.insert_events(tx, &bucket, vec![event])?
+                        .first()
+                        .and_then(|event| event.id)
+                        .ok_or_else(|| {
+                            DatastoreError::InternalError("Import event has no ID".into())
+                        })?
+                };
+                ids.push(id.to_string());
+            }
+            self.last_heartbeat.remove(&bucket);
+            event_ids.insert(bucket, ids);
+        }
+        let receipt = DurableImportReceipt {
+            request_id: request_id.into(),
+            event_ids,
+        };
+        let encoded = serde_json::to_string(&receipt)
+            .map_err(|_| DatastoreError::InternalError("Invalid import receipt".into()))?;
+        insert_receipt(tx, "INSERT INTO aw_v1_import_receipts (request_id, fingerprint, receipt) VALUES (?1, ?2, ?3)",
+            rusqlite::params![request_id, fingerprint, encoded])?;
+        Ok(receipt)
+    }
+}
+
+fn valid_native_key(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn native_event_end(event: &Event) -> Option<DateTime<Utc>> {
+    if event.duration < chrono::Duration::zero() {
+        return None;
+    }
+    exact_timestamp_ns(event.timestamp)?;
+    event.duration.num_nanoseconds()?;
+    event
+        .timestamp
+        .checked_add_signed(event.duration)
+        .filter(|end| exact_timestamp_ns(*end).is_some())
+}
+
+fn stored_event_ids(events: Vec<Event>) -> Result<Vec<String>, DatastoreError> {
+    events
+        .into_iter()
+        .map(|event| {
+            event
+                .id
+                .map(|id| id.to_string())
+                .ok_or_else(|| DatastoreError::InternalError("Stored event has no ID".into()))
+        })
+        .collect()
+}
+
+fn insert_receipt(
+    tx: &Transaction,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<(), DatastoreError> {
+    // RAISE(IGNORE) не возвращает ошибку SQLite, но и не сохраняет receipt.
+    if tx.execute(sql, params).map_err(durable_sql_error)? != 1 {
+        return Err(DatastoreError::InternalError(
+            "Missing durable receipt".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn durable_sql_error(error: rusqlite::Error) -> DatastoreError {
@@ -1508,19 +2489,84 @@ fn durable_sql_error(error: rusqlite::Error) -> DatastoreError {
     ))
 }
 
-fn read_durable_receipt(
+fn sync_renamed_receipts(tx: &Transaction, name: Option<&str>) -> Result<(), DatastoreError> {
+    // У legacy-базы до инициализации v1 может не быть именного журнала.
+    let has_ledger: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='aw_v1_bucket_receipts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(durable_sql_error)?;
+    if !has_ledger {
+        return Ok(());
+    }
+    // Старое имя сохраняет историю повторов. При возврате имени допустимы
+    // только идентичные подтверждения, иначе откатываем всё переименование.
+    tx.execute(
+        "INSERT OR IGNORE INTO aw_v1_bucket_receipts (bucket, request_id, fingerprint, receipt)
+         SELECT b.name, r.request_id, r.fingerprint, r.receipt
+         FROM buckets b JOIN aw_v1_receipts r ON r.bucketrow=b.id
+         WHERE ?1 IS NULL OR b.name=?1",
+        [name],
+    )
+    .map_err(durable_sql_error)?;
+    let mismatch: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM buckets b JOIN aw_v1_receipts r ON r.bucketrow=b.id
+                WHERE (?1 IS NULL OR b.name=?1) AND NOT EXISTS (
+                    SELECT 1 FROM aw_v1_bucket_receipts n
+                    WHERE n.bucket=b.name AND n.request_id=r.request_id
+                      AND n.fingerprint=r.fingerprint AND n.receipt=r.receipt
+                ))",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(durable_sql_error)?;
+    if mismatch {
+        return Err(DatastoreError::InvalidEvent("idempotency conflict".into()));
+    }
+    Ok(())
+}
+
+fn read_bucket_receipt(
     conn: &Connection,
-    bucketrow: i64,
+    bucket: &str,
     request_id: &str,
 ) -> Result<Option<(String, DurableReceipt)>, DatastoreError> {
     let row: Option<(String, String)> = conn.query_row(
-        "SELECT fingerprint, receipt FROM aw_v1_receipts WHERE bucketrow = ?1 AND request_id = ?2",
-        rusqlite::params![bucketrow, request_id],
+        "SELECT fingerprint, receipt FROM aw_v1_bucket_receipts WHERE bucket = ?1 AND request_id = ?2",
+        rusqlite::params![bucket, request_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional().map_err(durable_sql_error)?;
     row.map(|(fingerprint, receipt)| {
-        let receipt = serde_json::from_str(&receipt)
-            .map_err(|_| DatastoreError::InternalError("Invalid durable receipt".into()))?;
+        let receipt = serde_json::from_str::<DurableReceipt>(&receipt)
+            .ok()
+            .filter(|r| r.request_id == request_id)
+            .ok_or_else(|| DatastoreError::InternalError("Invalid durable receipt".into()))?;
+        Ok((fingerprint, receipt))
+    })
+    .transpose()
+}
+
+fn read_import_receipt(
+    conn: &Connection,
+    request_id: &str,
+) -> Result<Option<(String, DurableImportReceipt)>, DatastoreError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT fingerprint, receipt FROM aw_v1_import_receipts WHERE request_id = ?1",
+            [request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(durable_sql_error)?;
+    row.map(|(fingerprint, receipt)| {
+        let receipt = serde_json::from_str::<DurableImportReceipt>(&receipt)
+            .ok()
+            .filter(|r| r.request_id == request_id)
+            .ok_or_else(|| DatastoreError::InternalError("Invalid import receipt".into()))?;
         Ok((fingerprint, receipt))
     })
     .transpose()
@@ -1537,8 +2583,10 @@ fn read_setting_receipt(
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional().map_err(durable_sql_error)?;
     row.map(|(fingerprint, receipt)| {
-        let receipt = serde_json::from_str(&receipt)
-            .map_err(|_| DatastoreError::InternalError("Invalid setting receipt".into()))?;
+        let receipt = serde_json::from_str::<DurableSettingReceipt>(&receipt)
+            .ok()
+            .filter(|r| r.request_id == request_id && r.key == key)
+            .ok_or_else(|| DatastoreError::InternalError("Invalid setting receipt".into()))?;
         Ok((fingerprint, receipt))
     })
     .transpose()
@@ -1601,9 +2649,7 @@ impl Datastore {
     /// Open a second, read-only handle on a database this process is also
     /// writing to, for serving reads (queries) without queueing behind the
     /// writer's worker. Unlike [`Datastore::open_read_only`] it shares the
-    /// WAL, so it sees every committed transaction; the writer batches
-    /// commits (15 s / 100 events), so call [`Datastore::force_commit`] on
-    /// the writer first when the newest events matter. Buckets created after
+    /// WAL, so it sees every committed transaction. Buckets created after
     /// opening are picked up on a cache miss or via
     /// [`Datastore::reload_buckets`].
     ///
@@ -1752,6 +2798,35 @@ impl Datastore {
         match self.request(Command::Export(bucket_id.map(str::to_owned), file))? {
             Response::Export(file, name) => Ok((file, name)),
             _ => panic!("Invalid response"),
+        }
+    }
+
+    pub fn native_export(&self, bucket_id: Option<&str>) -> Result<Vec<u8>, DatastoreError> {
+        match self.request(Command::NativeExport(bucket_id.map(str::to_owned)))? {
+            Response::NativeExport(bytes) => Ok(bytes),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid export response".into(),
+            )),
+        }
+    }
+
+    pub fn native_export_csv(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, DatastoreError> {
+        match self.request(Command::NativeExportCsv(
+            bucket_id.to_owned(),
+            start,
+            end,
+            limit,
+        ))? {
+            Response::NativeExport(bytes) => Ok(bytes),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid export response".into(),
+            )),
         }
     }
 
@@ -1926,6 +3001,59 @@ impl Datastore {
         _unwrap_empty_response(self.request(Command::InitializeDurable())?)
     }
 
+    pub fn get_native_settings(&self) -> Result<HashMap<String, String>, DatastoreError> {
+        match self.request(Command::GetNativeSettings())? {
+            Response::KeyValues(values) => Ok(values),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid settings response".into(),
+            )),
+        }
+    }
+
+    pub fn durable_import(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+        buckets: Vec<DurableImportBucket>,
+    ) -> Result<DurableImportReceipt, DatastoreError> {
+        match self.request(Command::DurableImport(
+            request_id.into(),
+            fingerprint.into(),
+            buckets,
+        ))? {
+            Response::DurableImportReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid import response".into(),
+            )),
+        }
+    }
+
+    /// Атомарно публикует явно подтверждённый snapshot в локальную реплику.
+    /// Receipt возвращается только после фиксации транзакции worker.
+    pub fn durable_sync_publication(
+        &self,
+        publication: SyncPublication,
+    ) -> Result<SyncReceipt, DatastoreError> {
+        match self.request(Command::DurableSyncPublication(publication))? {
+            Response::SyncReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid sync publication response".into(),
+            )),
+        }
+    }
+
+    pub fn get_durable_import_receipt(
+        &self,
+        request_id: &str,
+    ) -> Result<DurableImportReceipt, DatastoreError> {
+        match self.request(Command::GetDurableImportReceipt(request_id.into()))? {
+            Response::DurableImportReceipt(receipt) => Ok(receipt),
+            _ => Err(DatastoreError::InternalError(
+                "Invalid import receipt response".into(),
+            )),
+        }
+    }
+
     pub fn durable_write(
         &self,
         bucket: &str,
@@ -1976,6 +3104,24 @@ impl Datastore {
             _ => Err(DatastoreError::InternalError(
                 "Invalid durable setting response".into(),
             )),
+        }
+    }
+
+    /// Проверка именно тем движком, который применяется в worker.
+    pub fn validate_m6_privacy_rules(
+        value: &serde_json::Value,
+    ) -> Result<serde_json::Value, DatastoreError> {
+        let rules: Vec<M6PrivacyRule> = serde_json::from_value(value.clone())
+            .map_err(|_| DatastoreWorker::invalid_privacy_rule())?;
+        DatastoreWorker::build_m6_privacy_engine(&rules)?;
+        serde_json::to_value(rules).map_err(|_| DatastoreWorker::invalid_privacy_rule())
+    }
+
+    /// Согласованный snapshot политики, реально применяемой worker.
+    pub fn get_m6_privacy_snapshot(&self) -> Result<String, DatastoreError> {
+        match self.request(Command::GetM6PrivacySnapshot())? {
+            Response::KeyValue(value) => Ok(value),
+            _ => Err(DatastoreWorker::privacy_integrity_error()),
         }
     }
 
