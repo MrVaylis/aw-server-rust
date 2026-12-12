@@ -295,6 +295,14 @@ pub enum DurableMutation {
     },
 }
 
+/// Неизменяемые проверки durable_write и durable_import внутри writer.
+/// Обработчики работают только с переданными данными, без вызова очереди.
+#[derive(Clone, Copy)]
+pub struct DurablePolicy {
+    pub check_mutation: fn(Option<&Bucket>, &DurableMutation) -> Result<(), DatastoreError>,
+    pub check_batch: fn(&Bucket, &[Event]) -> Result<(), DatastoreError>,
+}
+
 /// Strict import input: unlike legacy TryVec, no invalid event is discarded.
 #[derive(Debug)]
 pub struct DurableImportBucket {
@@ -305,6 +313,26 @@ pub struct DurableImportBucket {
 // Даже после импорта с явными ID оставляем SQLite запас для автоматической
 // нумерации (более 34 лет при 1000 событий в секунду).
 pub(crate) const MAX_IMPORT_EVENT_ID: i64 = i64::MAX - (1 << 40);
+
+// После замены полей событие должно по-прежнему помещаться в native-ответ.
+pub(crate) const MAX_NATIVE_EVENT_DATA: usize = (512 - 16) * 1024;
+
+fn check_import_size(event: &Event, capacity: usize) -> Result<(), DatastoreError> {
+    let size = serde_json::to_vec(&event.data)
+        .map_err(|_| DatastoreError::InvalidEvent("invalid import event".into()))?
+        .len();
+    if size > capacity {
+        return Err(DatastoreError::InvalidEvent(
+            "archive metadata limit".into(),
+        ));
+    }
+    if size > MAX_NATIVE_EVENT_DATA {
+        return Err(DatastoreError::InvalidEvent(
+            "filtered event exceeds limits".into(),
+        ));
+    }
+    Ok(())
+}
 
 impl DurableImportBucket {
     /// Validate the typed native import contract for both HTTP and Rust callers.
@@ -355,9 +383,23 @@ pub struct DurableImportReceipt {
     pub event_ids: BTreeMap<String, Vec<String>>,
 }
 
+#[path = "archive_import.rs"]
+mod archive_import;
+
+pub struct ArchiveParts(
+    Box<dyn Iterator<Item = Result<DurableImportBucket, DatastoreError>> + Send>,
+);
+
+impl fmt::Debug for ArchiveParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ArchiveParts")
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Command {
+    ImportArchive(String, (usize, usize), ArchiveParts),
     Export(Option<String>, File),
     NativeExport(Option<String>),
     NativeExportCsv(
@@ -602,6 +644,7 @@ fn legacy_marker_without_source_requires_explicit_path() {
 
 struct DatastoreWorker {
     responder: RequestReceiver,
+    durable_policy: Option<DurablePolicy>,
     legacy_import_opts: LegacyImportOptions,
     quit: bool,
     uncommitted_events: usize,
@@ -621,6 +664,7 @@ impl DatastoreWorker {
     pub fn new(responder: RequestReceiver, legacy_import_opts: LegacyImportOptions) -> Self {
         DatastoreWorker {
             responder,
+            durable_policy: None,
             legacy_import_opts,
             quit: false,
             uncommitted_events: 0,
@@ -1567,6 +1611,32 @@ impl DatastoreWorker {
                     .map(|(_, receipt)| Response::DurableReceipt(receipt))
                     .ok_or(DatastoreError::NoSuchKey(request_id))
             }
+            Command::ImportArchive(digest, expected, mut parts) => {
+                if self.read_only {
+                    return Err(DatastoreError::InvalidEvent("read only".into()));
+                }
+                self.commit = true;
+                tx.execute_batch("SAVEPOINT aw_archive")
+                    .map_err(durable_sql_error)?;
+                let result = self.import_archive(ds, tx, &digest, expected, &mut parts.0);
+                if result.is_err() {
+                    self.last_heartbeat.clear();
+                    if tx
+                        .execute_batch("ROLLBACK TO aw_archive; RELEASE aw_archive")
+                        .is_err()
+                        || ds.reload_buckets(tx).is_err()
+                    {
+                        self.rollback = true;
+                        return Err(DatastoreError::InternalError(
+                            "Archive rollback failed".into(),
+                        ));
+                    }
+                } else if let Err(error) = tx.execute_batch("RELEASE aw_archive") {
+                    self.rollback = true;
+                    return Err(durable_sql_error(error));
+                }
+                result.map(|_| Response::Empty())
+            }
             Command::DurableImport(request_id, fingerprint, buckets) => {
                 self.commit = true;
                 tx.execute_batch("SAVEPOINT aw_v1_import")
@@ -2090,6 +2160,27 @@ impl DatastoreWorker {
         if !valid_native_key(bucket, 512) || !valid_native_key(request_id, 64) {
             return Err(DatastoreError::InvalidEvent("invalid write key".into()));
         }
+        // Между чтением метаданных, CAS и записью нет второго запроса
+        // в очередь. Повторы выше не зависят от дальнейшей судьбы бакета.
+        let checked = if let Some(policy) = self.durable_policy {
+            let current = match &mutation {
+                DurableMutation::CreateBucket { .. }
+                | DurableMutation::DeleteBucket
+                | DurableMutation::DeleteEvents(_)
+                | DurableMutation::CompareAndDeleteEvent { .. } => None,
+                _ => Some(ds.policy_bucket(tx, bucket)?),
+            };
+            (policy.check_mutation)(current.as_ref(), &mutation)?;
+            current.map(|metadata| (policy, metadata))
+        } else {
+            None
+        };
+        let check_filtered = |events: &[Event]| {
+            if let Some((policy, metadata)) = &checked {
+                (policy.check_batch)(metadata, events)?;
+            }
+            Ok::<_, DatastoreError>(())
+        };
         let valid_insert = |event: &Event| event.id.is_none() && native_event_end(event).is_some();
         match &mutation {
             DurableMutation::Events(events)
@@ -2215,6 +2306,7 @@ impl DatastoreWorker {
             DurableMutation::Events(events) => {
                 let accepted = events.len();
                 let filtered = self.privacy_engine.filter_events(bucket, events);
+                check_filtered(&filtered)?;
                 self.last_heartbeat.remove(bucket);
                 (
                     accepted,
@@ -2226,13 +2318,16 @@ impl DatastoreWorker {
                 // event in the cache used by the next native request.
                 self.last_heartbeat.remove(bucket);
                 let stored = match self.privacy_engine.filter_event(bucket, event) {
-                    Some(event) => vec![ds.heartbeat(
-                        tx,
-                        bucket,
-                        event,
-                        pulsetime,
-                        &mut self.last_heartbeat,
-                    )?],
+                    Some(event) => {
+                        check_filtered(std::slice::from_ref(&event))?;
+                        vec![ds.heartbeat(
+                            tx,
+                            bucket,
+                            event,
+                            pulsetime,
+                            &mut self.last_heartbeat,
+                        )?]
+                    }
                     None => Vec::new(),
                 };
                 (1, stored_event_ids(stored)?)
@@ -2259,6 +2354,7 @@ impl DatastoreWorker {
                     .ok_or_else(|| {
                         DatastoreError::InvalidEvent("event rejected by privacy policy".into())
                     })?;
+                check_filtered(std::slice::from_ref(&event))?;
                 ds.update_existing_event(tx, bucket, &event)?;
                 self.last_heartbeat.remove(bucket);
                 (1, stored_event_ids(vec![event])?)
@@ -2359,6 +2455,9 @@ impl DatastoreWorker {
         let mut bucket_ids = HashSet::new();
         for item in &buckets {
             item.validate()?;
+            if let Some(policy) = self.durable_policy {
+                (policy.check_batch)(&item.bucket, &item.events)?;
+            }
             if !bucket_ids.insert(item.bucket.id.as_str()) {
                 return Err(DatastoreError::InvalidEvent("invalid import bucket".into()));
             }
@@ -2379,6 +2478,7 @@ impl DatastoreWorker {
             let id = item.bucket.id.clone();
             // Bounds are derived from the events actually persisted by SQLite.
             item.bucket.metadata = Default::default();
+            let capacity = crate::archive_export::import_capacity(&item.bucket)?;
             ds.create_bucket(tx, item.bucket)?;
             let mut events = Vec::with_capacity(item.events.len());
             for event in item.events {
@@ -2393,7 +2493,11 @@ impl DatastoreWorker {
                     .ok_or_else(|| {
                         DatastoreError::InvalidEvent("import rejected by privacy policy".into())
                     })?;
+                check_import_size(&event, capacity)?;
                 events.push(event);
+            }
+            if let Some(policy) = self.durable_policy {
+                (policy.check_batch)(&ds.policy_bucket(tx, &id)?, &events)?;
             }
             pending.insert(id, events);
         }
@@ -2731,10 +2835,29 @@ impl Datastore {
     }
 
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
+        Self::spawn_worker(method, legacy_import_opts, None)
+    }
+
+    /// Открывает нативный профиль без legacy-импорта. Политика едина
+    /// для всех клонов этого writer и устанавливается до первой команды.
+    pub fn new_with_durable_policy(dbpath: String, policy: DurablePolicy) -> Self {
+        Self::spawn_worker(
+            DatastoreMethod::File(dbpath),
+            LegacyImportOptions::default(),
+            Some(policy),
+        )
+    }
+
+    fn spawn_worker(
+        method: DatastoreMethod,
+        legacy_import_opts: LegacyImportOptions,
+        policy: Option<DurablePolicy>,
+    ) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts);
+            di.durable_policy = policy;
             di.work_loop(method);
         });
         Datastore { requester }
@@ -3008,6 +3131,19 @@ impl Datastore {
                 "Invalid settings response".into(),
             )),
         }
+    }
+
+    pub fn import_archive(
+        &self,
+        digest: String,
+        expected: (usize, usize),
+        parts: impl Iterator<Item = Result<DurableImportBucket, DatastoreError>> + Send + 'static,
+    ) -> Result<(), DatastoreError> {
+        _unwrap_empty_response(self.request(Command::ImportArchive(
+            digest,
+            expected,
+            ArchiveParts(Box::new(parts)),
+        ))?)
     }
 
     pub fn durable_import(

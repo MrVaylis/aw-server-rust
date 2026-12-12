@@ -772,9 +772,41 @@ impl DatastoreInstance {
         })
     }
 
+    /// Метаданные для проверки записи читаем в транзакции writer. Границы
+    /// событий для политики не нужны. Запись через кэш должна идти в ту же строку.
+    pub(crate) fn policy_bucket(
+        &self,
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Bucket, DatastoreError> {
+        let current = conn
+            .query_row(
+                "SELECT id, name, type, client, hostname, created, NULL, NULL, data
+                 FROM buckets WHERE name=?1",
+                [id],
+                Self::parse_bucket_row,
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => DatastoreError::NoSuchBucket(id.into()),
+                _ => DatastoreError::InternalError("Cannot read bucket policy".into()),
+            })?;
+        let cached = self
+            .buckets_cache
+            .get(id)
+            .ok_or_else(|| DatastoreError::InternalError("Missing writer bucket".into()))?;
+        if current.bid != cached.bid
+            || current._type != cached._type
+            || current.client != cached.client
+            || current.data != cached.data
+        {
+            return Err(DatastoreError::InternalError("Stale writer bucket".into()));
+        }
+        Ok(current)
+    }
+
     /// Strict export metadata and bounds come from the caller's SQLite
     /// transaction, never from a reader cache keyed by bucket names.
-    fn read_native_export_buckets(
+    pub(crate) fn read_native_export_buckets(
         conn: &Connection,
         selected: Option<&str>,
     ) -> Result<HashMap<String, Bucket>, DatastoreError> {

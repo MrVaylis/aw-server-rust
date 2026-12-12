@@ -17,7 +17,9 @@ macro_rules! json_map {
     }};
 }
 
+mod archive_export;
 mod datastore;
+pub use archive_export::export_archive;
 mod export;
 mod legacy_import;
 mod privacy_filter;
@@ -34,7 +36,7 @@ pub use self::datastore::NEWEST_DB_VERSION;
 pub use self::worker::Datastore;
 pub use self::worker::LegacyImportOptions;
 pub use self::worker::{
-    DurableImportBucket, DurableImportReceipt, DurableMutation, DurableReceipt,
+    DurableImportBucket, DurableImportReceipt, DurableMutation, DurablePolicy, DurableReceipt,
     DurableSettingReceipt,
 };
 
