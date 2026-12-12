@@ -406,6 +406,7 @@ enum Status {
     Waiting,
     Running,
     Degraded,
+    QueueBlocked,
     Unavailable,
     Stopped,
     ShutdownDelayed,
@@ -421,6 +422,7 @@ impl Status {
             Self::Waiting => "ActivityWatch: verifying local engine",
             Self::Running => "ActivityWatch: local collection active",
             Self::Degraded => "ActivityWatch: degraded; pending data retained",
+            Self::QueueBlocked => "ActivityWatch: queue full. Restart with the original collectors and approve pending delivery.",
             Self::Unavailable => "ActivityWatch: unavailable; paused",
             Self::Stopped => "ActivityWatch: stopping",
             Self::EngineStopped => "ActivityWatch: Engine stopped; collection paused",
@@ -956,95 +958,141 @@ fn worker(
         for (bucket, event) in planner.observe(&policy, sample) {
             batches.entry(bucket).or_default().push(event);
         }
-        let enqueue_result = (|| -> Result<(), QueueError> {
-            // Сериализуем принятие паузы и локальный SQLite commit. При смене
-            // сеанса не ставим уже подготовленные события в очередь.
+        // При заполненной очереди после сбоя освобождаем место до новой
+        // записи. Сразу после записи доставляем текущий интервал без задержки.
+        let prepared = (|| -> Result<_, QueueError> {
+            let mut writes = Vec::new();
             for (bucket, events) in batches {
-                let mut gate = control.lock();
-                if !gate.active
-                    || gate.stopped
-                    || gate.generation != state.generation
-                    || CONSOLE_STOP.load(Ordering::Acquire)
-                    || current_local_session() != Some(session)
-                {
-                    return Ok(());
-                }
                 if !events
                     .iter()
                     .all(|event| policy.permits_event(bucket, event))
                 {
                     return Err(QueueError::PolicyBlocked);
                 }
-                let id = request_id()?;
-                let batch = PreparedWrite::events(bucket, &id, &events)?;
-                // До успешной сверки SQLite никакое новое согласие не может
-                // предположить, что очередь пуста.
-                gate.pending_batches = None;
-                queue.enqueue(&batch)?;
-                gate.pending_batches = Some(queue.status()?.pending_batches);
+                writes.push(PreparedWrite::events(bucket, &request_id()?, &events)?);
             }
-            Ok(())
+            let drain = !writes.is_empty() && !queue.status()?.has_room_for(&writes);
+            Ok((writes, drain))
         })();
-        if let Err(error) = enqueue_result {
-            eprintln!("Collection paused: {error}");
-            control.pause(Some(state.generation), Status::Unavailable);
-            continue;
-        }
-        if !control.is_current(state.generation) {
-            continue;
-        }
-        if current_local_session() != Some(session) {
-            control.pause(Some(state.generation), Status::Unavailable);
-            continue;
-        }
-        // Только ограниченное число FIFO batches за итерацию; неизвестные или
-        // исключённые предыдущей/новой политикой события остаются на диске.
-        let enabled: Vec<_> = policy.buckets().map(|(bucket, _, _)| bucket).collect();
-        for _ in 0..8 {
-            if !control.is_current(state.generation) || current_local_session() != Some(session) {
-                break;
-            }
-            let result = queue.flush_selected(&client, Some(&enabled), |bucket, body| {
-                current_local_session() == Some(session)
-                    && policy.permits_pending(bucket, body)
-                    && control.begin_delivery(state.generation)
-            });
-            let pending = queue.status().map(|status| status.pending_batches);
-            control.finish_delivery(pending.as_ref().ok().copied());
-            if let Err(error) = pending {
-                eprintln!("Queue status unavailable after delivery: {error}");
+        let (writes, drain) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("Collection paused: {error}");
                 control.pause(Some(state.generation), Status::Unavailable);
-                break;
+                continue;
             }
-            match result {
-                Ok(receipt) => {
-                    failures = 0;
-                    let status = if (policy.needs_idle() && idle_ms.is_none()) || window_unavailable
-                    {
-                        Status::Degraded
-                    } else {
-                        Status::Running
-                    };
-                    control.status(state.generation, status);
-                    if receipt.is_none() {
+        };
+        for before_enqueue in [true, false] {
+            if before_enqueue {
+                if !drain {
+                    continue;
+                }
+            } else {
+                let enqueue_result = (|| -> Result<(), QueueError> {
+                    // Повторно проверяем согласие после возможной доставки.
+                    for batch in &writes {
+                        let mut gate = control.lock();
+                        if !gate.active
+                            || gate.stopped
+                            || gate.generation != state.generation
+                            || CONSOLE_STOP.load(Ordering::Acquire)
+                            || current_local_session() != Some(session)
+                        {
+                            return Ok(());
+                        }
+                        // До успешной сверки SQLite никакое новое согласие не может
+                        // предположить, что очередь пуста.
+                        gate.pending_batches = None;
+                        queue.enqueue(batch)?;
+                        gate.pending_batches = Some(queue.status()?.pending_batches);
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = enqueue_result {
+                    eprintln!("Collection paused: {error}");
+                    control.pause(Some(state.generation), Status::Unavailable);
+                    break;
+                }
+                if !control.is_current(state.generation) {
+                    break;
+                }
+                if current_local_session() != Some(session) {
+                    control.pause(Some(state.generation), Status::Unavailable);
+                    break;
+                }
+            }
+            // Только ограниченное число FIFO batches за итерацию; неизвестные или
+            // исключённые предыдущей/новой политикой события остаются на диске.
+            let enabled: Vec<_> = policy.buckets().map(|(bucket, _, _)| bucket).collect();
+            // До enqueue достаточно освободить место для одного интервала.
+            // Без новых записей число итераций ограничено размером очереди.
+            let limit = if before_enqueue {
+                state.pending_batches.unwrap_or(0)
+            } else {
+                8
+            };
+            for _ in 0..limit {
+                if !control.is_current(state.generation) || current_local_session() != Some(session)
+                {
+                    break;
+                }
+                let result = queue.flush_selected(&client, Some(&enabled), |bucket, body| {
+                    current_local_session() == Some(session)
+                        && policy.permits_pending(bucket, body)
+                        && control.begin_delivery(state.generation)
+                });
+                let pending = queue.status();
+                control.finish_delivery(pending.as_ref().ok().map(|value| value.pending_batches));
+                let capacity = pending
+                    .as_ref()
+                    .is_ok_and(|value| value.has_room_for(&writes));
+                if let Err(error) = pending {
+                    eprintln!("Queue status unavailable after delivery: {error}");
+                    control.pause(Some(state.generation), Status::Unavailable);
+                    break;
+                }
+                match result {
+                    Ok(receipt) => {
+                        failures = 0;
+                        let status =
+                            if (policy.needs_idle() && idle_ms.is_none()) || window_unavailable {
+                                Status::Degraded
+                            } else {
+                                Status::Running
+                            };
+                        control.status(state.generation, status);
+                        if receipt.is_none() || (before_enqueue && capacity) {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        ready = false;
+                        planner.reset();
+                        if control.is_current(state.generation) {
+                            if current_local_session() != Some(session) {
+                                control.pause(Some(state.generation), Status::Unavailable);
+                            } else {
+                                eprintln!("Local delivery: {error}");
+                                let transient = matches!(&error, QueueError::Native(error) if error.retryable());
+                                retry(&control, state.generation, &mut failures, transient);
+                            }
+                        }
                         break;
                     }
                 }
-                Err(error) => {
-                    ready = false;
-                    planner.reset();
-                    if control.is_current(state.generation) {
-                        if current_local_session() != Some(session) {
-                            control.pause(Some(state.generation), Status::Unavailable);
-                        } else {
-                            eprintln!("Local delivery: {error}");
-                            let transient =
-                                matches!(&error, QueueError::Native(error) if error.retryable());
-                            retry(&control, state.generation, &mut failures, transient);
-                        }
-                    }
-                    break;
-                }
+            }
+            if !control.is_current(state.generation) || !ready {
+                break;
+            }
+            if before_enqueue
+                && !queue
+                    .status()
+                    .is_ok_and(|value| value.has_room_for(&writes))
+            {
+                // Нельзя удалять или отправлять старые записи выключенных модулей.
+                planner.reset();
+                control.pause(Some(state.generation), Status::QueueBlocked);
+                break;
             }
         }
         if let Some(engine) = managed.as_mut() {

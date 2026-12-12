@@ -48,6 +48,16 @@ pub struct QueueStatus {
     pub pending_bytes: u64,
 }
 
+impl QueueStatus {
+    #[cfg(any(windows, test))]
+    pub(crate) fn has_room_for(&self, writes: &[PreparedWrite]) -> bool {
+        self.pending_batches.saturating_add(writes.len() as u64) <= MAX_BATCHES
+            && writes.iter().fold(self.pending_bytes, |total, write| {
+                total.saturating_add(write.body_len() as u64)
+            }) <= MAX_BYTES
+    }
+}
+
 pub struct AgentQueue {
     connection: Connection,
     profile_id: String,
@@ -420,6 +430,15 @@ mod tests {
             assert!(queue.enqueue(&write).unwrap());
         }
         let extra = PreparedWrite::events("local.test", "extra", &[event]).unwrap();
+        assert!(!queue
+            .status()
+            .unwrap()
+            .has_room_for(std::slice::from_ref(&extra)));
+        assert!(!QueueStatus {
+            pending_batches: 0,
+            pending_bytes: MAX_BYTES
+        }
+        .has_room_for(std::slice::from_ref(&extra)));
         assert!(matches!(queue.enqueue(&extra), Err(QueueError::Full)));
         assert_eq!(queue.status().unwrap().pending_batches, MAX_BATCHES);
     }
