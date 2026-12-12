@@ -2478,8 +2478,8 @@ impl DatastoreWorker {
             let id = item.bucket.id.clone();
             // Bounds are derived from the events actually persisted by SQLite.
             item.bucket.metadata = Default::default();
-            let capacity = crate::archive_export::import_capacity(&item.bucket)?;
             ds.create_bucket(tx, item.bucket)?;
+            let capacity = crate::archive_export::import_capacity(&ds.get_bucket(&id)?)?;
             let mut events = Vec::with_capacity(item.events.len());
             for event in item.events {
                 if let Some(id) = event.id {

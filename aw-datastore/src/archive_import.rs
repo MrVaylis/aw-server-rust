@@ -113,7 +113,6 @@ impl DatastoreWorker {
         for part in parts {
             let part = part?;
             let first = state.accept(&part)?;
-            let capacity = crate::archive_export::import_capacity(&part.bucket)?;
             if let Some(policy) = self.durable_policy {
                 (policy.check_batch)(&part.bucket, &part.events)?;
             }
@@ -122,6 +121,8 @@ impl DatastoreWorker {
                 ds.create_bucket(tx, part.bucket)?;
                 self.last_heartbeat.remove(&id);
             }
+            // Сверяем размер с сохранённой датой создания, включая следующие части.
+            let capacity = crate::archive_export::import_capacity(&ds.get_bucket(&id)?)?;
             // Замена значений может увеличить размер данных. Ограничиваем
             // число уже отфильтрованных событий, ожидающих записи.
             let checked = self
@@ -505,6 +506,49 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .unwrap();
         assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn generated_creation_time_counts_towards_both_import_limits() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch("CREATE TABLE aw_v1_import_receipts (
+                request_id TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL
+            ) WITHOUT ROWID").unwrap();
+        let boundary = || {
+            let mut item = part("a", &[0]);
+            item.bucket.created = None;
+            item.bucket.data.insert("long".into(), json!(""));
+            let event_bytes = serde_json::to_vec(&item.events[0].data).unwrap().len();
+            let padding =
+                crate::archive_export::import_capacity(&item.bucket).unwrap() - event_bytes;
+            item.bucket
+                .data
+                .insert("long".into(), json!("x".repeat(padding)));
+            assert_eq!(
+                crate::archive_export::import_capacity(&item.bucket).unwrap(),
+                event_bytes
+            );
+            item
+        };
+        let mut writer = worker();
+        for request in [
+            command(vec![Ok(boundary())]),
+            Command::DurableImport("test".into(), "test".into(), vec![boundary()]),
+        ] {
+            let result = writer.execute_request(request, &mut ds, &tx);
+            assert!(
+                matches!(result,Err(DatastoreError::InvalidEvent(message)) if message == "archive metadata limit")
+            );
+            assert!(ds.get_buckets().is_empty());
+            let receipts: i64 = tx
+                .query_row("SELECT count(*) FROM aw_v1_import_receipts", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(receipts, 0);
+        }
     }
 
     #[test]
