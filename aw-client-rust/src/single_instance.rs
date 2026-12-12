@@ -37,6 +37,12 @@ impl SingleInstance {
                 .join("activitywatch"),
         };
         let lock_dir = root.join("client_locks");
+        #[cfg(windows)]
+        let _creation_guard = {
+            std::fs::create_dir_all(&root).map_err(|_| SingleInstanceError::LockDirCreation)?;
+            windows_privacy::create_directory(&lock_dir)?
+        };
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&lock_dir).map_err(|_| SingleInstanceError::LockDirCreation)?;
 
         Self::acquire(&lock_dir.join(client_name))
@@ -73,6 +79,15 @@ impl SingleInstance {
         let path = directory.join(name);
         #[cfg(windows)]
         crate::agent_runtime::validate_lock_path(&path)?;
+        #[cfg(windows)]
+        let _creation_guard = {
+            let parent = directory
+                .parent()
+                .ok_or(SingleInstanceError::LockDirCreation)?;
+            std::fs::create_dir_all(parent).map_err(|_| SingleInstanceError::LockDirCreation)?;
+            windows_privacy::create_directory(directory)?
+        };
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&directory).map_err(|_| SingleInstanceError::LockDirCreation)?;
         #[cfg(windows)]
         crate::agent_runtime::validate_lock_path(&path)?;
@@ -109,7 +124,12 @@ mod tests {
     #[test]
     fn lock_survives_file_and_releases_on_drop() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("agent.lock");
+        let lock_dir = directory.path().join("private");
+        #[cfg(windows)]
+        let _guard = windows_privacy::create_directory(&lock_dir).unwrap();
+        #[cfg(not(windows))]
+        std::fs::create_dir(&lock_dir).unwrap();
+        let path = lock_dir.join("agent.lock");
         let lock = SingleInstance::acquire(&path).unwrap();
         assert!(matches!(
             SingleInstance::acquire(&path),

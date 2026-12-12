@@ -135,13 +135,14 @@ impl AgentQueue {
         if !valid_profile_id(profile_id) {
             return Err(QueueError::InvalidQueue);
         }
+        #[cfg(not(windows))]
         match fs::create_dir(directory) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error.into()),
         }
         #[cfg(windows)]
-        let directory_guard = windows_privacy::directory(directory)?;
+        let directory_guard = windows_privacy::create_directory(directory)?;
         let path = database_path(directory)?;
         if fs::read_dir(directory)?.next().is_some() {
             return Err(QueueError::ExistingDirectory);
@@ -350,7 +351,7 @@ mod tests {
     #[test]
     fn disabled_collector_does_not_block_an_independent_queue() {
         let directory = tempfile::tempdir().unwrap();
-        let mut queue = AgentQueue::initialize(directory.path(), PROFILE).unwrap();
+        let mut queue = AgentQueue::initialize(&directory.path().join("queue"), PROFILE).unwrap();
         for bucket in ["window", "afk"] {
             let batch = PreparedWrite::events(bucket, "stable", &[Event::default()]).unwrap();
             queue.enqueue(&batch).unwrap();
@@ -369,7 +370,7 @@ mod tests {
     #[test]
     fn policy_block_preserves_pending_head() {
         let directory = tempfile::tempdir().unwrap();
-        let mut queue = AgentQueue::initialize(directory.path(), PROFILE).unwrap();
+        let mut queue = AgentQueue::initialize(&directory.path().join("queue"), PROFILE).unwrap();
         let batch = PreparedWrite::events("local.test", "stable", &[Event::default()]).unwrap();
         assert!(queue.enqueue(&batch).unwrap());
         let client = NativeClient::for_profile(1, PROFILE).unwrap();
@@ -383,7 +384,8 @@ mod tests {
     #[test]
     fn queue_persists_identity_and_rejects_conflicting_replay() {
         let directory = tempfile::tempdir().unwrap();
-        let mut queue = AgentQueue::initialize(directory.path(), PROFILE).unwrap();
+        let path = directory.path().join("queue");
+        let mut queue = AgentQueue::initialize(&path, PROFILE).unwrap();
         let event = Event::default();
         let write =
             PreparedWrite::events("local.test", "stable", std::slice::from_ref(&event)).unwrap();
@@ -399,7 +401,7 @@ mod tests {
             Err(QueueError::Conflict)
         ));
         drop(queue);
-        let mut queue = AgentQueue::open(directory.path()).unwrap();
+        let mut queue = AgentQueue::open(&path).unwrap();
         assert_eq!(queue.profile_id(), PROFILE);
         assert_eq!(queue.status().unwrap().pending_batches, 1);
         let unbound = NativeClient::new(1).unwrap();
@@ -418,7 +420,7 @@ mod tests {
     #[test]
     fn quota_keeps_all_existing_pending_batches() {
         let directory = tempfile::tempdir().unwrap();
-        let mut queue = AgentQueue::initialize(directory.path(), PROFILE).unwrap();
+        let mut queue = AgentQueue::initialize(&directory.path().join("queue"), PROFILE).unwrap();
         let event = Event::default();
         for index in 0..MAX_BATCHES {
             let write = PreparedWrite::events(
@@ -446,14 +448,16 @@ mod tests {
     #[test]
     fn initialization_does_not_adopt_other_files() {
         let directory = tempfile::tempdir().unwrap();
-        fs::write(directory.path().join("existing.txt"), b"synthetic").unwrap();
+        let path = directory.path().join("queue");
+        #[cfg(windows)]
+        let _guard = windows_privacy::create_directory(&path).unwrap();
+        #[cfg(not(windows))]
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("existing.txt"), b"synthetic").unwrap();
         assert!(matches!(
-            AgentQueue::initialize(directory.path(), PROFILE),
+            AgentQueue::initialize(&path, PROFILE),
             Err(QueueError::ExistingDirectory)
         ));
-        assert_eq!(
-            fs::read(directory.path().join("existing.txt")).unwrap(),
-            b"synthetic"
-        );
+        assert_eq!(fs::read(path.join("existing.txt")).unwrap(), b"synthetic");
     }
 }

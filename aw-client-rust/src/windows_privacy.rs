@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -12,6 +12,14 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const SHARE_READ_WRITE: u32 = 1 | 2;
 const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const ERROR_ALREADY_EXISTS: i32 = 183;
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit_handle: i32,
+}
 
 #[repr(C)]
 struct FileInfo {
@@ -36,6 +44,8 @@ struct Acl {
 extern "system" {
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInfo) -> i32;
     fn LocalFree(pointer: *mut c_void) -> *mut c_void;
+    fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
+    fn lstrlenW(value: *const u16) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -62,6 +72,13 @@ extern "system" {
     fn IsValidSid(sid: *mut c_void) -> i32;
     fn IsValidAcl(acl: *const Acl) -> i32;
     fn GetAce(acl: *const Acl, index: u32, ace: *mut *mut c_void) -> i32;
+    fn ConvertSidToStringSidW(sid: *mut c_void, value: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        value: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
 }
 
 struct Descriptor(*mut c_void);
@@ -109,10 +126,9 @@ fn permitted_grant(
         || (only_children && (!inherited_by_children || creator))
 }
 
-fn verify_acl(file: &File, directory: bool) -> io::Result<()> {
+fn current_user_sid(token: &mut [usize; 32]) -> io::Result<*mut c_void> {
     // TOKEN_USER начинается с указателя на SID. Выровненный буфер вмещает
     // SID_AND_ATTRIBUTES и SECURITY_MAX_SID_SIZE (68 байт) на обеих архитектурах.
-    let mut token = [0usize; 32];
     let mut used = 0;
     // GetCurrentProcessToken() — псевдодескриптор -4, TokenUser = 1.
     if unsafe {
@@ -120,7 +136,7 @@ fn verify_acl(file: &File, directory: bool) -> io::Result<()> {
             -4isize as *mut c_void,
             1,
             token.as_mut_ptr().cast(),
-            std::mem::size_of_val(&token) as u32,
+            std::mem::size_of_val(token) as u32,
             &mut used,
         )
     } == 0
@@ -128,6 +144,15 @@ fn verify_acl(file: &File, directory: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let user = token[0] as *mut c_void;
+    if user.is_null() || unsafe { IsValidSid(user) } == 0 {
+        return Err(denied());
+    }
+    Ok(user)
+}
+
+fn verify_acl(file: &File, directory: bool) -> io::Result<()> {
+    let mut token = [0usize; 32];
+    let user = current_user_sid(&mut token)?;
     let mut owner = null_mut();
     let mut acl = null_mut();
     let mut raw = null_mut();
@@ -228,6 +253,81 @@ pub(crate) fn directory(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn private_sddl() -> io::Result<String> {
+    let mut token = [0usize; 32];
+    let user = current_user_sid(&mut token)?;
+    let mut text = null_mut();
+    if unsafe { ConvertSidToStringSidW(user, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _text = Descriptor(text.cast());
+    if text.is_null() {
+        return Err(denied());
+    }
+    // Указатель возвращён WinAPI и остаётся действительным до LocalFree.
+    let sid = String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(text, lstrlenW(text) as usize)
+    });
+    // Защищённый DACL не наследует дополнительные разрешения родителя.
+    // Права распространяются на SQLite и её будущие служебные файлы.
+    Ok(format!(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})"
+    ))
+}
+
+fn create_directory_with_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing directory parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing directory name"))?;
+    // canonicalize возвращает абсолютный путь с поддержкой длинных имён Windows.
+    let mut wide: Vec<u16> = std::fs::canonicalize(parent)?
+        .join(name)
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid directory path",
+        ));
+    }
+    wide.push(0);
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut raw = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut raw, null_mut())
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _descriptor = Descriptor(raw);
+    if raw.is_null() {
+        return Err(denied());
+    }
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: raw,
+        inherit_handle: 0,
+    };
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Создаёт отдельный каталог атомарно с защищённым ACL. Существующий каталог
+/// не перенастраивается и обязан пройти исходную строгую проверку.
+pub(crate) fn create_directory(path: &Path) -> io::Result<File> {
+    create_directory_with_sddl(path, &private_sddl()?)?;
+    directory(path)
+}
+
 pub(crate) fn open_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     let file = options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -294,5 +394,82 @@ mod tests {
         assert!(!permitted_grant(
             inherited, 0x40000, true, false, false, false
         ));
+    }
+
+    #[test]
+    fn new_private_directory_does_not_inherit_extra_read_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("broad-parent");
+        let broad_sddl = format!("{}(A;OICI;GR;;;WD)", private_sddl().unwrap());
+        create_directory_with_sddl(&parent, &broad_sddl).unwrap();
+        assert_eq!(
+            directory(&parent).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let path = parent.join("private");
+        let guard = create_directory(&path).unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        let file = open_file(&path.join("fixture"), &mut options).unwrap();
+        drop(file);
+        drop(guard);
+        assert!(create_directory(&path).is_ok());
+        // Существующий небезопасный каталог не исправляется скрытно.
+        assert_eq!(
+            create_directory(&parent).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            directory(&parent).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn agent_queue_is_private_under_a_broad_parent() {
+        use crate::agent_queue::AgentQueue;
+        use crate::native::PreparedWrite;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("broad-parent");
+        let broad_sddl = format!("{}(A;OICI;GR;;;WD)", private_sddl().unwrap());
+        create_directory_with_sddl(&parent, &broad_sddl).unwrap();
+        let path = parent.join("queue");
+        let profile_id = "0123456789abcdef0123456789abcdef";
+        let mut queue = AgentQueue::initialize(&path, profile_id).unwrap();
+        let write =
+            PreparedWrite::events("fixture", "request", &[aw_models::Event::default()]).unwrap();
+        assert!(queue.enqueue(&write).unwrap());
+        drop(queue);
+        let queue = AgentQueue::open(&path).unwrap();
+        assert_eq!(queue.profile_id(), profile_id);
+        assert_eq!(queue.status().unwrap().pending_batches, 1);
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn agent_lock_is_private_under_a_broad_parent() {
+        use crate::single_instance::{SingleInstance, SingleInstanceError};
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("broad-parent");
+        let broad_sddl = format!("{}(A;OICI;GR;;;WD)", private_sddl().unwrap());
+        create_directory_with_sddl(&parent, &broad_sddl).unwrap();
+        let path = parent.join("native-agent-locks");
+        let profile_id = "0123456789abcdef0123456789abcdef";
+        let lock = SingleInstance::acquire_agent_lock(&path, profile_id).unwrap();
+        assert!(matches!(
+            SingleInstance::acquire_agent_lock(&path, profile_id),
+            Err(SingleInstanceError::AlreadyRunning)
+        ));
+        drop(lock);
+        let _next = SingleInstance::acquire_agent_lock(&path, profile_id).unwrap();
+        assert!(directory(&path).is_ok());
+        assert_eq!(
+            directory(&parent).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
