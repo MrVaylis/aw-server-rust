@@ -446,6 +446,69 @@ mod tests {
     }
 
     #[test]
+    fn byte_quota_is_exact_and_rejects_overflow_without_losing_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queue");
+        let mut queue = AgentQueue::initialize(&path, PROFILE).unwrap();
+        let target = 256 * 1024;
+        let make_write = |index: usize, size: usize| {
+            let id = format!("byte-{index:03}");
+            let mut event = Event::default();
+            event.data.insert("fixture".into(), serde_json::json!(""));
+            let overhead = PreparedWrite::events("local.test", &id, &[event.clone()])
+                .unwrap()
+                .body_len();
+            event.data.insert(
+                "fixture".into(),
+                serde_json::json!("x".repeat(size - overhead)),
+            );
+            let write = PreparedWrite::events("local.test", &id, &[event]).unwrap();
+            assert_eq!(write.body_len(), size);
+            write
+        };
+        let batches = MAX_BYTES as usize / target;
+        for index in 0..batches - 1 {
+            assert!(queue.enqueue(&make_write(index, target)).unwrap());
+        }
+        let before = queue.status().unwrap();
+        assert_eq!(before.pending_bytes, MAX_BYTES - target as u64);
+        let last = make_write(batches - 1, target - 1023);
+        assert!(before.has_room_for(std::slice::from_ref(&last)));
+        assert!(queue.enqueue(&last).unwrap());
+        let before_overflow = queue.status().unwrap();
+        assert_eq!(before_overflow.pending_bytes, MAX_BYTES - 1023);
+        let extra = make_write(batches, 1024);
+        assert!(!before_overflow.has_room_for(std::slice::from_ref(&extra)));
+        assert!(matches!(queue.enqueue(&extra), Err(QueueError::Full)));
+        assert_eq!(queue.status().unwrap(), before_overflow);
+        let almost_full = make_write(batches + 1, 1022);
+        assert!(queue.enqueue(&almost_full).unwrap());
+        let almost = queue.status().unwrap();
+        assert_eq!(almost.pending_bytes, MAX_BYTES - 1);
+        assert_eq!(queue.status().unwrap(), almost);
+        assert!(!queue.enqueue(&almost_full).unwrap());
+        drop(queue);
+        assert_eq!(AgentQueue::open(&path).unwrap().status().unwrap(), almost);
+
+        let exact_path = directory.path().join("exact");
+        let mut exact = AgentQueue::initialize(&exact_path, PROFILE).unwrap();
+        for index in 0..batches {
+            assert!(exact.enqueue(&make_write(index, target)).unwrap());
+        }
+        let full = exact.status().unwrap();
+        assert_eq!(full.pending_bytes, MAX_BYTES);
+        assert_eq!(full.pending_batches, batches as u64);
+        assert!(!full.has_room_for(std::slice::from_ref(&extra)));
+        assert!(matches!(exact.enqueue(&extra), Err(QueueError::Full)));
+        assert_eq!(exact.status().unwrap(), full);
+        drop(exact);
+        assert_eq!(
+            AgentQueue::open(&exact_path).unwrap().status().unwrap(),
+            full
+        );
+    }
+
+    #[test]
     fn initialization_does_not_adopt_other_files() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("queue");

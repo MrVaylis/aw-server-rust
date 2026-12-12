@@ -763,4 +763,134 @@ mod tests {
         value["modules"].as_object_mut().unwrap().remove("aw-sync");
         assert!(Paths::parse(&serde_json::to_vec(&value).unwrap(), "default").is_err());
     }
+
+    #[test]
+    #[ignore = "requires sibling aw-engine.exe and an explicitly isolated synthetic fixture"]
+    fn managed_engine_process_lifecycle_and_profile_isolation() {
+        use crate::native::PreparedWrite;
+        use aw_models::Event;
+        use std::net::TcpListener;
+
+        // Запуск только отдельным процессом тестов, с пустым деревом данных.
+        // Никакие реальные Windows-сеансы, сборщики и автозапуск не затрагиваются.
+        let root = PathBuf::from(
+            std::env::var_os("AW_MANAGED_TEST_ROOT").expect("explicit synthetic fixture root"),
+        );
+        let root = project_directory(&root).expect("local fixture root");
+        assert!(root.is_dir());
+        let home = root.join("home");
+        let config = root.join("paths.toml");
+        assert_eq!(
+            project_directory(Path::new(&std::env::var_os("AW_HOME").expect("AW_HOME"))).unwrap(),
+            home
+        );
+        assert_eq!(
+            fs::canonicalize(std::env::var_os("AW_PATHS_FILE").expect("AW_PATHS_FILE")).unwrap(),
+            config
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap().trim(), "[paths]");
+        assert!(!home.exists(), "fixture home must be unused");
+
+        let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let mut a = ManagedEngine::prepare("fixture-a", port, None).unwrap();
+        let mut b = ManagedEngine::prepare("fixture-b", port, None).unwrap();
+        for engine in [&a, &b] {
+            for module in [
+                &engine.paths.modules.engine,
+                &engine.paths.modules.agent,
+                &engine.paths.modules.notify,
+                &engine.paths.modules.sync,
+            ] {
+                for path in module.all() {
+                    let projected = project_directory(path).unwrap();
+                    assert!(projected.starts_with(&home));
+                    assert!(!path.exists(), "fixture module already exists");
+                }
+            }
+        }
+
+        assert!(a.start(None, || false).is_err());
+        assert!(!a.running());
+        assert!(a.start(None, || true).is_err());
+        assert!(!a.running());
+        assert_eq!(listener(port).unwrap(), Listener::Owned(std::process::id()));
+        drop(reserved);
+        eprintln!("fixture: cancellation and occupied port rejected before spawn");
+
+        let started = Instant::now();
+        let (id_a, client_a) = a.start(None, || true).unwrap();
+        assert!(a.endpoint_owned());
+        assert_eq!(client_a.profile_identity().unwrap(), id_a);
+        eprintln!(
+            "fixture: engine A ready pid={} elapsed_ms={}",
+            a.child.as_ref().unwrap().id(),
+            started.elapsed().as_millis()
+        );
+        assert!(a.start(None, || true).is_err());
+        assert!(b.start(None, || true).is_err());
+        assert!(!b.running());
+
+        let bucket = "local.fixture";
+        client_a
+            .create_bucket(bucket, "fixture", "synthetic", &serde_json::Map::new())
+            .unwrap();
+        let mut queue = a.open_queue(&id_a).unwrap();
+        let write = PreparedWrite::events(bucket, "stable-fixture", &[Event::default()]).unwrap();
+        assert!(queue.enqueue(&write).unwrap());
+        // Сервер подтвердил запись, но локальное удаление не выполнено.
+        let first = client_a.send(&write).unwrap();
+        assert_eq!(queue.status().unwrap().pending_batches, 1);
+        drop(queue);
+        a.shutdown(|| panic!("fixture shutdown delayed")).unwrap();
+        assert!(!a.running());
+        assert_eq!(listener(port).unwrap(), Listener::Free);
+        assert!(client_a.verify_durable().is_err());
+
+        let (id_b, client_b) = b.start(None, || true).unwrap();
+        assert_ne!(id_a, id_b);
+        assert!(client_a.verify_durable().is_err());
+        let mut old_queue = AgentQueue::open(&a.paths.queue()).unwrap();
+        assert!(matches!(
+            old_queue.flush_one(&client_b),
+            Err(QueueError::ProfileMismatch)
+        ));
+        assert_eq!(old_queue.status().unwrap().pending_batches, 1);
+        drop(old_queue);
+        let b_queue = b.open_queue(&id_b).unwrap();
+        assert_eq!(b_queue.status().unwrap().pending_batches, 0);
+        drop(b_queue);
+        b.shutdown(|| panic!("fixture shutdown delayed")).unwrap();
+        assert_eq!(listener(port).unwrap(), Listener::Free);
+        eprintln!("fixture: clean shutdown and different profile on reused port");
+
+        let (same_id, mut client) = a.start(Some(&id_a), || true).unwrap();
+        assert_eq!(same_id, id_a);
+        let mut queue = a.open_queue(&id_a).unwrap();
+        assert_eq!(queue.flush_one(&client).unwrap(), Some(first));
+        assert_eq!(queue.status().unwrap().pending_batches, 0);
+        drop(queue);
+        for attempt in 0..MAX_RESTARTS {
+            let child = a.child.as_mut().unwrap();
+            // Только собственный синтетический дочерний Engine.
+            child.kill().unwrap();
+            let status = child.wait().unwrap();
+            assert!(!status.success());
+            assert!(client.verify_durable().is_err());
+            client = a.restart(status, &id_a, || true).unwrap();
+            assert!(a.endpoint_owned());
+            assert_eq!(client.profile_identity().unwrap(), id_a);
+            assert_eq!(a.restarts, attempt + 1);
+            eprintln!("fixture: bounded restart {} verified", attempt + 1);
+        }
+        let child = a.child.as_mut().unwrap();
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert!(a.restart(status, &id_a, || true).is_err());
+        assert_eq!(a.restarts, MAX_RESTARTS);
+        assert!(a.shutdown(|| panic!("fixture shutdown delayed")).is_err());
+        assert!(!a.running());
+        assert_eq!(listener(port).unwrap(), Listener::Free);
+        eprintln!("fixture: restart budget exhausted; no owned process or listener remains");
+    }
 }
